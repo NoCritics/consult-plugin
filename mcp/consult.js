@@ -119,8 +119,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'The prompt to send.' },
-        model: { type: 'string', description: 'Optional model override (e.g. "gemini-3.8-flash", "gemini-3.8-flash-high", "claude-opus-5-5-high"). Omit to use the CLI default. Call `agy_status` for the ids this account can reach rather than guessing; a base id without an effort suffix uses that model\'s default effort.' },
-        effort: { type: 'string', enum: [...AGY_EFFORTS], description: 'Optional reasoning effort. Model-dependent (gemini-3.8-flash: low, medium, high); agy rejects an unsupported level with a clear error. Redundant when the model id already ends in an effort (e.g. "-high").' },
+        model: { type: 'string', description: 'Optional model override (e.g. "gemini-4-carbon-low", "gemini-4-neon-high", "claude-opus-5-5-high"). Omit to use the CLI default. Call `agy_status` for the ids this account can reach rather than guessing; a base id without an effort suffix uses that model\'s default effort.' },
+        effort: { type: 'string', enum: [...AGY_EFFORTS], description: 'Optional reasoning effort. Model-dependent; agy rejects an unsupported level with a clear error. Redundant when the model id already ends in an effort (e.g. "-high").' },
         images: { type: 'array', items: { type: 'string' }, description: 'Optional list of image file paths to attach (absolute paths, or relative to the session cwd). PNG, JPEG, GIF, WebP - validated by file signature, not extension. Use for screenshots, diagrams, UI mockups, error dialogs, or any question that needs the model to SEE something. agy opens them off disk itself.' },
         timeout_s: TIMEOUT_S_PROP
       },

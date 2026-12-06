@@ -13,7 +13,7 @@ This is the default Google-side provider. `/consult:gemini` works only with a pa
 ## Steps
 
 1. Read `$ARGUMENTS`. Parse optional flags from the start:
-   - `--model <id>` -> set `model` (e.g. `gemini-3.8-flash`, `gemini-3.8-flash-high`, `claude-opus-5-5-high`)
+   - `--model <id>` -> set `model` (e.g. `gemini-4-carbon-low`, `gemini-4-neon-high`, `claude-opus-5-5-high`; `agy_status` lists them)
    - `--timeout <seconds>` (or `<n>m` for minutes, e.g. `15m`) -> set `timeout_s` in the tool args, 30-1800 seconds
    - `--effort low|medium|high|xhigh|max` -> set `effort` (model-dependent; agy names the levels a model supports if one is refused)
    - Any image paths in the request (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`), or an explicit `--image <path>` flag -> collect into `images` and drop them from the prompt text. Never describe the image instead of attaching it.
@@ -48,4 +48,4 @@ The `agy` subprocess runs headless. It auto-denies shell commands, but it CAN cr
 - **agy fronts non-Google models too** — `claude-opus-5-5-high`, `claude-sonnet-5-5-medium`, `gpt-oss-120b-medium` alongside the Gemini family. Call `agy_status` for the live list rather than guessing; ids encode an effort suffix.
 - **Don't pass `--model` unless the user named one.** The CLI default is fine and model ids rotate.
 - **Every call carries a large built-in system prompt** (~31k input tokens even for a one-word question). Fast in wall-clock, not cheap in tokens.
-- `--effort` is redundant when the model id already encodes one (e.g. `gemini-3.8-flash-high`).
+- `--effort` is redundant when the model id already encodes one (e.g. `gemini-4-neon-high`).

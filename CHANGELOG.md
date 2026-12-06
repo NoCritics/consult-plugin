@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [0.18.2] - 2026-12-06
+
+### Fixed
+
+- **agy model examples follow agy 1.5.25.** agy no longer offers `gemini-3.8-flash`; the `ask_agy` descriptions, `/consult:agy` and the example settings now name `gemini-4-carbon-low`, `gemini-4-neon-high` and `claude-opus-5-5-high`. agy reports a model id it no longer has as an effort that model does not support, so that error now adds "call agy_status for the model ids this account can reach".
+
 ## [0.18.1] - 2026-11-24
 
 ### Added

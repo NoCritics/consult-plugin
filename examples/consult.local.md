@@ -19,7 +19,7 @@
 
 # ----- Antigravity / agy (Google; the default Google provider) -----
 # Model ids encode effort and rotate; the agy_status tool lists them.
-# agy_model: gemini-3.8-flash-high
+# agy_model: gemini-4-neon-high
 # agy_effort: high                      # low | medium | high | xhigh | max (model-dependent)
 # agy_timeout_ms: 300000                # default: timeout_ms
 # agy_image_dir: C:\Users\me\Pictures\ai  # agy_generate_image output; default: <project>/consult-images, else ~/Pictures/consult-images

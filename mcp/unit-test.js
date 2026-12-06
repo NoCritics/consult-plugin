@@ -594,6 +594,16 @@ eq('hookArgs: codex_hooks true -> no flag', hookArgs(true), []);
   truthy('agy refused read and command: keeps the edits-or-shell message', (mixed?.message ?? '').includes('file edits or shell actions'));
 }
 
+// ---- 0.18.2: agy 1.5.25 dropped gemini-3.8-flash and reports an unknown id as an unsupported effort ----
+{
+  const stdout = JSON.stringify({ status: 'ERROR', error: 'invalid model selection (--model "gemini-3.8-flash" --effort "low"): --effort is not supported for model "gemini-3.8-flash"' });
+  throwsWith('agy invalid model selection: points to agy_status', () => parseAgyResult(stdout, ''), /agy_status/);
+  const other = JSON.stringify({ status: 'ERROR', error: 'model stream interrupted' });
+  let otherMessage = '';
+  try { parseAgyResult(other, ''); } catch (error) { otherMessage = error.message; }
+  truthy('agy other error: no agy_status hint', otherMessage.startsWith('agy returned status=ERROR') && !otherMessage.includes('agy_status'));
+}
+
 
 // ---- v0.8.0: agy 1.2.10+ exit 3 with a partial response ----
 {

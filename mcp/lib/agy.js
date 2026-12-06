@@ -46,8 +46,7 @@ import {
 } from './util.js';
 import { loadImages, detectImageType, readDimensions } from './image.js';
 
-// What agy 1.3 accepts. Each model supports a subset (gemini-3.8-flash: low,
-// medium, high) and agy rejects the rest with an error listing them.
+// What agy accepts. Each model supports a subset, and agy rejects the rest.
 export const AGY_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 
 // Prepended to every agy prompt. Not enforcement -- it steers a model that has
@@ -184,7 +183,9 @@ export function parseAgyResult(stdout, stderr, printTimeoutMs = null) {
   const status = parsed.status ?? 'UNKNOWN';
   if (status !== 'SUCCESS') {
     const detail = parsed.error || parsed.message || parsed.response || JSON.stringify(parsed).slice(0, 500);
-    throw new Error(scrubPii(`agy returned status=${status}: ${detail}`));
+    // agy 1.5.25 reports a model id it no longer has as an effort that model does not support.
+    const hint = /invalid model selection/i.test(String(detail)) ? ' (call agy_status for the model ids this account can reach)' : '';
+    throw new Error(scrubPii(`agy returned status=${status}: ${detail}${hint}`));
   }
   if (typeof parsed.response !== 'string') {
     throw new Error(scrubPii(`agy JSON missing .response field: ${JSON.stringify(parsed).slice(0, 500)}`));
