@@ -3109,7 +3109,9 @@ if (SPAWN_OPTS.shell) {
     const dotDot = await guardFor(guardWork, { toolName: 'edit', input: { path: path.join(guardWork, '..', 'guard other', 'f.txt') } });
     eq('guard: .. out is blocked', dotDot.block, true);
     eq('guard: the reason is a sentence naming folder and path', dotDot.reason.startsWith('This task is fenced to ') && dotDot.reason.endsWith(' is outside it.'), true);
-    eq('guard: drive case', await guardFor(guardWork, { toolName: 'write', input: { path: guardWork.toUpperCase().replace('\u0416', '\u0436') + '\\f.txt' } }), undefined);
+    // Another letter case is the same folder on Windows and macOS, and another one on Linux.
+    const otherCase = await guardFor(guardWork, { toolName: 'write', input: { path: guardWork.toUpperCase().replace('\u0416', '\u0436') + '\\f.txt' } });
+    eq('guard: another letter case is inside only where the file system ignores case', otherCase?.block === true, !['win32', 'darwin'].includes(process.platform));
     eq('guard: junction out is blocked', (await guardFor(guardWork, { toolName: 'write', input: { path: path.join(guardWork, 'link', 'f.txt') } })).block, true);
     eq('guard: a sibling sharing a prefix is outside', (await guardFor(guardWork, { toolName: 'write', input: { path: guardWork + ' two\\f.txt' } })).block, true);
     eq('guard: file_path is read too', (await guardFor(guardWork, { toolName: 'write', input: { file_path: path.join(guardOther, 'f.txt') } })).block, true);
@@ -3482,7 +3484,8 @@ if (SPAWN_OPTS.shell) {
 // `fakeCli` is the stand-in's Node code; `driver` is the body
 // of an async function given `lib` (url of mcp/lib) and returns what to report.
 async function withFakeCli(name, fakeCli, driver) {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-fake-'));
+  // The real path: the resolver answers with it, and a temp folder can be spelled with a short name (RUNNER~1).
+  const folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'consult-fake-')));
   try {
     const bin = path.join(folder, 'bin');
     const work = path.join(folder, 'work');
