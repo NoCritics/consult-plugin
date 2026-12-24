@@ -54,10 +54,10 @@ The default participants are `claude`, `codex` and `agy`. `gemini` (legacy CLI, 
 When `tied: false` and `verbose: false` (the default):
 
 ```
-Council verdict (Borda 6 / max 6, total 32.1s):
+Council verdict (Borda 5 / max 6, total 32.1s):
 
   Winner: codex (B) - 5 pts
-  claude (A): 3 pts | agy (C): 4 pts
+  claude (A): 1 pts | agy (C): 3 pts
 
 <winner_response verbatim, no edits>
 ```
@@ -97,13 +97,13 @@ Per-judge rankings:
 
 All candidates:
 
-[claude (A): 3 pts]
+[claude (A): 1 pts]
 <response_a>
 
 [codex (B): 5 pts]
 <response_b>
 
-[agy (C): 4 pts]
+[agy (C): 3 pts]
 <response_c>
 ```
 
@@ -114,7 +114,7 @@ All candidates:
 
 ## File handling (always on)
 
-The CLI subprocesses have no access to your filesystem. Inline any file the user references into the prompt before calling the tool. Same heuristics as the other consult commands, but with TIGHTER size limits because the council sends the prompt 6 times.
+Put everything the members need into the prompt; don't rely on them reading your files (Codex runs in a read-only sandbox by default, so it can read but not write; agy can also write in folders trusted in agy; the Claude member gets no tools and local models read nothing). Inline any file the user references into the prompt before calling the tool. Same heuristics as the other consult commands, but with TIGHTER size limits because the council sends the prompt 6 times.
 
 - **Detect:** explicit paths (with ranges like `src/api.py:50-80`), "this file" (the most recent file you `Read`; ask if ambiguous), directory mentions (Glob; confirm if > 5 files). Pasted code passes through as is.
 - **Inline** each file as `` `path` `` followed by a fenced block. For files of 20+ lines, prefix each line with its source line number, right-aligned, then ` | ` (a `:50-80` range starts at 50). Files first, the question last.

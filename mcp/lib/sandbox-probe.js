@@ -1,8 +1,10 @@
 // Runs INSIDE `codex sandbox -c sandbox_mode=workspace-write` (started by
 // sandboxCheck in delegate-fence.js) and prints one JSON line:
 //   { cwdWritable, homeRefused, internetRefused, loopbackOpen, childHomeRefused }
-// The sandbox is trustworthy for pi only when all five are true. A null means
-// the probe could not tell, which the caller treats as inconclusive (not cached).
+// The sandbox is trustworthy for pi only when all five are true. opencode runs
+// with the network on, so for it only the three file checks (cwdWritable,
+// homeRefused, childHomeRefused) count. A null means the probe could not tell,
+// which the caller treats as inconclusive (not cached).
 // Self-contained on purpose: it imports nothing from consult.
 
 import fs from 'node:fs';

@@ -22,7 +22,7 @@ export function toastText(record: CallRecord): string {
   return `consult: ✗ ${record.provider} failed`
 }
 
-export function pushText(record: CallRecord): string {
+function pushText(record: CallRecord): string {
   return `consult: ${record.provider} finished after ${formatDuration(durationOf(record))}`.slice(0, PUSH_MAX)
 }
 

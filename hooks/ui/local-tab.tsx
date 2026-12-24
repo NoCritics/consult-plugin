@@ -59,7 +59,6 @@ function runnerLabel(shown: LocalShow, runner: string): string {
 // or a proposal not saved yet.
 function rowNote(row: LocalRow | null): string {
   if (row === null || row.saved_state === 'kept') return ''
-  if (row.saved_state === 'gone' && row.replacement !== null) return `saved ${row.saved} gone → ${row.replacement}, another quant of the same model`
   if (row.saved_state === 'gone') return `saved ${row.saved} gone`
   if (row.saved_state === 'replaced') return `saved ${row.saved} gone → ${row.replacement}, another quant of the same model`
   return row.reason

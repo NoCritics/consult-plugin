@@ -64,6 +64,20 @@ function resolveBare(use_bare) {
   return Boolean(process.env.ANTHROPIC_API_KEY);
 }
 
+// With `--output-format json` claude says why it failed in the JSON on stdout,
+// also when it exits non-zero. null when there is no such reason there.
+function claudeExitError(e) {
+  if (e?.kind !== 'nonzero_exit') return null;
+  let parsed;
+  try { parsed = JSON.parse(String(e.stdout).trim()); }
+  catch (_) { return null; }
+  return parsed?.is_error ? claudeReportedError(parsed) : null;
+}
+
+function claudeReportedError(parsed) {
+  return new Error(scrubPii(`claude returned error: ${parsed.result || parsed.error || JSON.stringify(parsed).slice(0, 500)}`));
+}
+
 export async function askClaude({ prompt, model, use_bare, system_prompt, timeout_ms = 180000 }) {
   requireString('prompt', prompt);
   validateModel(model);
@@ -71,7 +85,12 @@ export async function askClaude({ prompt, model, use_bare, system_prompt, timeou
 
   const args = buildClaudeArgs({ bare, model, system_prompt });
 
-  const { stdout, latency_ms } = await runCli({ cmd: 'claude', args, prompt, timeout_ms, label: 'claude' });
+  let stdout, latency_ms;
+  try {
+    ({ stdout, latency_ms } = await runCli({ cmd: 'claude', args, prompt, timeout_ms, label: 'claude' }));
+  } catch (e) {
+    throw claudeExitError(e) ?? e;
+  }
 
   let parsed;
   try { parsed = JSON.parse(stdout.trim()); }
@@ -79,9 +98,7 @@ export async function askClaude({ prompt, model, use_bare, system_prompt, timeou
     throw new Error(scrubPii(`claude JSON parse failed: ${e.message}. stdout (first 2000): ${stdout.slice(0, 2000)}`));
   }
 
-  if (parsed.is_error) {
-    throw new Error(scrubPii(`claude returned error: ${parsed.result || parsed.error || JSON.stringify(parsed).slice(0, 500)}`));
-  }
+  if (parsed.is_error) throw claudeReportedError(parsed);
   if (typeof parsed.result !== 'string') {
     throw new Error(scrubPii(`claude JSON missing .result field: ${JSON.stringify(parsed).slice(0, 500)}`));
   }

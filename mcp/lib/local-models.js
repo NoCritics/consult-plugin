@@ -9,8 +9,6 @@
 // has the same name before the colon. The result always says so.
 
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
 import { CONSULT_DEFAULTS } from './defaults.js';
 import { readCapped } from './local.js';
 
@@ -405,8 +403,6 @@ export function ollamaBase(base_url) {
   return found ? found[1] : null;
 }
 
-// Ollama's /api/tags, or null for any failure: a runner other than Ollama,
-// one that is down, or an answer that isn't the model list.
 // MoE or dense, from Ollama's /api/show: a model with experts is MoE. null
 // when Ollama doesn't say (not running, model gone, no model_info).
 export async function ollamaArch(base_url, name, timeout_ms = 3000) {
@@ -431,6 +427,8 @@ export async function ollamaArch(base_url, name, timeout_ms = 3000) {
   }
 }
 
+// Ollama's /api/tags, or null for any failure: a runner other than Ollama,
+// one that is down, or an answer that isn't the model list.
 export async function fetchTags(base_url, timeout_ms = 3000) {
   const base = ollamaBase(base_url);
   if (base === null) return null;
@@ -494,111 +492,6 @@ export async function liveFacts(settings) {
   return { facts, vram_mb: facts === null ? null : vram };
 }
 
-// --- Saving confirmed nicknames ---
-
-const MODEL_KEY = /^local_model(?:_fast|_vision|_vision_best|_big)?$/;
-
-const ROLE_KEYS = Object.freeze({
-  default: 'local_model',
-  fast: 'local_model_fast',
-  vision: 'local_model_vision',
-  'vision-best': 'local_model_vision_best',
-  vision_best: 'local_model_vision_best',
-  big: 'local_model_big'
-});
-
-// Sets or removes (null) `local_model*` lines in a consult.local.md text and
-// leaves every other byte alone: the BOM, the line ends, comments, other
-// keys, the body. A replaced line keeps its trailing `# comment`. A text with
-// no frontmatter gets a block on top; no text at all becomes just the block.
-export function rewriteLocalModelLines(text, changes) {
-  for (const key of Object.keys(changes)) {
-    const value = changes[key];
-    if (value !== null && (typeof value !== 'string' || value.trim() === '' || UNSAFE_NAME.test(value))) {
-      throw new Error('Not a model name that can be written: ' + JSON.stringify(value) + '.');
-    }
-    if (!MODEL_KEY.test(key)) throw new Error(`Only local_model settings can be written here, not \`${key}\`.`);
-  }
-  if (text === null || text === undefined) text = '';
-  const bom = text.charCodeAt(0) === 0xFEFF ? '﻿' : '';
-  if (bom) text = text.slice(1);
-  const eol = /^[^\n]*\r\n/.test(text) ? '\r\n' : '\n';
-  const lines = text.split(/\r?\n/);
-  let closing = -1;
-  if (lines[0] === '---') {
-    // As parseFrontmatter: the first later line that starts with ---.
-    for (let index = 1; index < lines.length; index++) {
-      if (lines[index].startsWith('---')) { closing = index; break; }
-    }
-  }
-  const pending = new Map(Object.entries(changes));
-  if (closing < 0) {
-    const block = ['---'];
-    for (const [key, value] of pending) {
-      if (value !== null) block.push(`${key}: ${value}`);
-    }
-    block.push('---');
-    return bom + block.join(eol) + eol + text;
-  }
-  const kept = [lines[0]];
-  for (let index = 1; index < closing; index++) {
-    const line = lines[index];
-    const found = /^\s*([A-Za-z0-9_]+)\s*:(.*)$/.exec(line);
-    if (!found || !pending.has(found[1])) {
-      kept.push(line);
-      continue;
-    }
-    const key = found[1];
-    const value = pending.get(key);
-    pending.delete(key);
-    if (value === null) continue;
-    const comment = /(\s+#.*)$/.exec(found[2]);
-    kept.push(`${key}: ${value}${comment ? comment[1] : ''}`);
-  }
-  for (const [key, value] of pending) {
-    if (value !== null) kept.push(`${key}: ${value}`);
-  }
-  for (let index = closing; index < lines.length; index++) kept.push(lines[index]);
-  return bom + kept.join(eol);
-}
-
-// The settings file in effect, as settings.js reads it: the project's when it
-// exists, else the global one. Files don't merge, so writing to the other
-// would change nothing.
-export function settingsTargetPath(cwd, home) {
-  const projectPath = path.join(cwd, '.claude', 'consult.local.md');
-  if (fs.existsSync(projectPath)) return projectPath;
-  return path.join(home, '.claude', 'consult.local.md');
-}
-
-// Writes the nicknames the user confirmed. Every model must be installed
-// (or an alias of one); otherwise nothing is written and the error names
-// each bad value. `null` removes a nickname.
-export function saveNicknames({ save, facts, cwd, home }) {
-  const changes = {};
-  const problems = [];
-  for (const [role, value] of Object.entries(save ?? {})) {
-    const key = ROLE_KEYS[role];
-    if (!key) {
-      problems.push(`\`${role}\` is not a nickname (use default, fast, vision, vision-best or big)`);
-      continue;
-    }
-    if (value !== null && (typeof value !== 'string' || !findFact(facts, value))) {
-      problems.push(`\`${value}\` (for ${role}) is not installed`);
-      continue;
-    }
-    changes[key] = value;
-  }
-  if (problems.length > 0) throw new Error(`Nothing was saved: ${problems.join('; ')}.`);
-  if (Object.keys(changes).length === 0) throw new Error('Nothing was saved: no nicknames were given.');
-  const target = settingsTargetPath(cwd, home);
-  let text = null;
-  try { text = fs.readFileSync(target, 'utf8'); } catch (_) { /* a new file */ }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, rewriteLocalModelLines(text, changes));
-  return { path: target, written: changes };
-}
-
 // --- Preparing a call ---
 
 // The model and time limit for one ask_local (or a council's local member).
@@ -609,7 +502,15 @@ export function prepareLocalCall({ requested, images, settings, callTimeoutMs, f
   const base = inCouncil ? (settings.council_timeout_ms ?? settings.timeout_ms) : settings.timeout_ms;
   const explicit = callTimeoutMs ?? settings.local_timeout_ms ?? null;
   if (facts === null || facts === undefined) {
-    return { model: requested || settings.local_model, timeout_ms: explicit ?? base, notes: {} };
+    const timeout_ms = explicit ?? base;
+    // A nickname means nothing to the runner: it is the saved model, or an error.
+    const role = requested ? NICKNAME_SPELLINGS[requested] : undefined;
+    if (!role) return { model: requested || settings.local_model, timeout_ms, notes: {} };
+    const model = savedModelName(savedNicknames(settings), role);
+    if (typeof model !== 'string') {
+      throw new Error(`There is no \`${requested}\` nickname saved yet; run /consult:setlocal to set one up, or pass the model's own name.`);
+    }
+    return { model, timeout_ms, notes: { resolved_from: requested } };
   }
   const saved = savedNicknames(settings);
   const resolution = resolveModel(requested || null, facts, saved);

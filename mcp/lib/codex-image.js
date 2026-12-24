@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { hookArgs, reasoningCfg, parseCodexJsonl, codexTimeoutError, codexHome, codexRunHooks, describeRun } from './codex.js';
+import { execPolicyArgs, reasoningCfg, parseCodexJsonl, codexTimeoutError, codexExitError, codexHome, codexRunHooks, describeRun } from './codex.js';
 import { runCli, shellSafeArgs } from './spawn-cli.js';
 import { loadImages, CODEX_IMAGE_ASPECT_RATIOS } from './image.js';
 import { agyImageOutputDir, findGeneratedImages, copyImagesTo, retargetPaths } from './agy.js';
@@ -90,7 +90,7 @@ export function codexImageBrief({ aspect_ratio, transparent_background, count, e
 
 // The codex exec command line. The brief goes in on stdin (the trailing `-`).
 export function codexImageArgs({ model, referencePaths, run_hooks, outFile }) {
-  const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '--enable', 'image_generation', ...hookArgs(run_hooks), '-o', outFile, '--json', '--color', 'never', '-c', reasoningCfg('low')];
+  const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '--enable', 'image_generation', ...execPolicyArgs(run_hooks), '-o', outFile, '--json', '--color', 'never', '-c', reasoningCfg('low')];
   if (model) args.push('-m', model);
   for (const referencePath of referencePaths) args.push('-i', referencePath);
   args.push('-');
@@ -223,7 +223,7 @@ export function finishCodexImageCall({ copied, copyError, threadFolder, failure,
       }
       const limitError = usageLimitFrom([failureText, stderr, codexFailure || ''].join('\n'));
       if (limitError) throw limitError;
-      throw failure;
+      throw codexExitError(failure) ?? failure;
     }
     // The shared timeout message names ask_codex's setting; images have their own.
     const reason = failureText.split('\n')[0].replace(/`timeout_ms`/g, '`codex_image_timeout_ms`').slice(0, 300);

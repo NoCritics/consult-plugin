@@ -1,4 +1,4 @@
-// The three delegate workers' command lines and output parsers. Pure: nothing
+// The four delegate workers' command lines and output parsers. Pure: nothing
 // here spawns a process. The supervisor takes workerCommand's result, spawns it
 // the way spawn-cli.js does (spawnableCmd(cmd), shellSafeArgs(args),
 // SPAWN_OPTS, cwd), feeds it stdinText, and hands the output lines to
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveCmd, SPAWN_OPTS } from './resolve-cmd.js';
 import { validateModel, validateReasoningEffort, validateSessionId } from './util.js';
-import { hookArgs, reasoningCfg, findRolloutFile, codexHome } from './codex.js';
+import { execPolicyArgs, reasoningCfg, findRolloutFile, codexHome } from './codex.js';
 import { validateAgyEffort, parseAgyErrorLine, isPartialOutput, printTimeoutSeconds } from './agy.js';
 import { CMD_UNSAFE_RE } from './spawn-cli.js';
 import { prepareRunnerCall, isValidEnvName } from './local-runners.js';
@@ -21,10 +21,9 @@ import { rateLimitsFromTail, hitKindOf } from './delegate-limits.js';
 import { SANDBOX_ENV_POLICY_ARGS } from './delegate-fence.js';
 import { findOpencodeBinary, opencodeEnvironment } from './opencode-models.js';
 
-export { lastRateLimitsIn } from './delegate-limits.js';
-
 // What every worker is told before the brief. A read task is told, in words,
-// to change nothing: only codex's sandbox and pi's tool set enforce it.
+// to change nothing. Not every worker enforces that, so the supervisor also
+// checks a read task's folder for changes after the run.
 export function workerPreamble(folder, isWrite = true, worker = null, fence = null, layer = null) {
   const noCommands = worker === 'agy' ? " You can't run commands here (no git, tests or builds): check your work by reading the files." : '';
   if (fence === 'full' || fence === 'none') {
@@ -121,13 +120,13 @@ function codexArgs({ task, isWrite, resume, fence }) {
   if (!resume) {
     return [
       'exec', '--json', '--color', 'never', '--skip-git-repo-check', '-s', sandbox,
-      ...networkArgs, ...hookArgs(false), ...modelArgs, '-'
+      ...networkArgs, ...execPolicyArgs(false), ...modelArgs, '-'
     ];
   }
   requireSessionId(task.worker_session);
   return [
     'exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode=${sandbox}`,
-    ...networkArgs, ...hookArgs(false), ...modelArgs, task.worker_session, '-'
+    ...networkArgs, ...execPolicyArgs(false), ...modelArgs, task.worker_session, '-'
   ];
 }
 
@@ -250,7 +249,8 @@ function localCommand({ task, nickname, workFolder, taskDir, isWrite, resume, pr
     resume ? '--session' : '--session-id', task.pi_session
   );
   // A read task gets pi's read-only tools only. A write task keeps the default
-  // tools: pi has no fence, which the user accepted.
+  // tools: where they may write is the fence's job (Codex's sandbox or the guard),
+  // and nothing limits it once the fence is lifted.
   if (!isWrite) args.push('--tools', PI_READ_ONLY_TOOLS);
   args.push(`@${briefPath}`);
   const command = {
@@ -330,7 +330,8 @@ export function workerCommand(task, { settings, runner = null, inventory = null,
   // The supervisor decides the fence once, before it stages anything, and passes it as `fence`.
   const fence = givenFence ?? narrowerFence(word.worker, taskFence({ ...task, worker: word.worker }), projectSettings(task.project).fence[word.worker]);
   const fenced = fence === 'fenced';
-  // Which mechanism holds the fence: agy's trusted-workspace settings. (Codex and local layers come with their own tasks.)
+  // Which mechanism holds the fence: agy's trusted-workspace settings, Codex's sandbox for opencode, and for
+  // pi the layer the supervisor picked (that sandbox, or consult's guard). Codex has its own flags and no layer.
   if (word.worker === 'local' && fenced && piLayer === null) throw new Error('A fenced local task needs piLayer (the sandbox or the guard, with its temp folders).');
   let fenceLayer = null;
   if (word.worker === 'opencode' && fenced) fenceLayer = 'sandbox';

@@ -1,6 +1,6 @@
-// Shared validators and filesystem helpers. Hoisted from per-provider files
-// to keep the validation contract uniform across codex/gemini/claude paths
-// and to give the chat_end implementations one walk-and-delete helper.
+// What the providers share: the checks on values that reach argv, the call's
+// abort signal, scrubbing, the timeout and INCOMPLETE errors, and the file
+// helpers the chat_end paths use.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,7 +20,8 @@ const MODEL_NAME_RE = /^[A-Za-z0-9._:/\-]+$/;
 const SESSION_ID_RE = /^[A-Fa-f0-9-]{8,64}$/;
 // Codex `model_reasoning_effort`. This is the API's enum (verified against
 // codex-cli 0.154.0); which values a given model honours is model-dependent --
-// gpt-6-astra rejects `minimal` with a clear 400 that names its own list, and
+// the current models (gpt-6.3-astra, gpt-6.1-sol) do not take `minimal`: codex
+// answers with a clear 400 that names the model's own list, and
 // we let that message through rather than second-guessing it here.
 export const REASONING_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const REASONING_EFFORT_SET = new Set(REASONING_EFFORTS);
@@ -154,15 +155,18 @@ export function readHead(filePath, n = 65536) {
 // user's home directory path. Not bulletproof -- defense-in-depth, not the
 // primary control.
 const HOME_DIR = os.homedir();
+// Any run of / or \ between its parts, so the path is found as JSON escapes it
+// (\\) and as a file:/// URL writes it, not only as this system spells it.
 const HOME_RE = HOME_DIR && HOME_DIR.length > 3
-  ? new RegExp(HOME_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+  ? new RegExp(HOME_DIR.split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\\\/]+'), 'gi')
   : null;
 const SCRUB_PATTERNS = [
   [/sk-(?:proj-|ant-)?[A-Za-z0-9_\-]{20,}/g, 'sk-***'],
   [/AIza[0-9A-Za-z_\-]{30,}/g, 'AIza***'],
   [/ghp_[A-Za-z0-9]{30,}/g, 'ghp_***'],
   [/((?:Bearer|Token)\s+)[A-Za-z0-9._\-]{16,}/gi, '$1***'],
-  [/((?:api[_-]?key|authorization|x-api-key)\s*[=:]\s*["']?)[A-Za-z0-9._\-]{8,}/gi, '$1***'],
+  // The quote before the colon is a JSON key's, with its backslash when the JSON is inside a string.
+  [/((?:api[_-]?key|authorization|x-api-key)(?:\\?["'])?\s*[=:]\s*(?:\\?["'])?)[A-Za-z0-9._\-]{8,}/gi, '$1***'],
 ];
 
 export function scrubPii(text) {

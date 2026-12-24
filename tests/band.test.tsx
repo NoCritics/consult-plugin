@@ -318,6 +318,17 @@ describe('band', () => {
     await ui.unmount()
   })
 
+  test('a running opencode task draws its row and Cancel', async ($, on) => {
+    const w = await withTasks($, on, [delegateRow({ worker: 'opencode', time_limit_ms: 180 * 60000 })], { delegate: args => (args[0] === 'show' ? { error: 'no show in this test' } : { cancelling: true }) })
+    const ui = await $.ui.mount(BAND)
+    expect(await ui.find({ text: /delegate · opencode · default/ })).toBeDefined()
+    await ui.press({ key: `cancel-task:${TASK}` })
+    await w.clock.settle()
+    const commands: string[] = []
+    for (const run of w.seen.delegateRuns) commands.push(run.argv.slice(3).join(' '))
+    expect(commands).toContain(`cancel ${TASK}`)
+  })
+
   test('a running delegated task draws its row, its clock against its limit and Cancel', async ($, on) => {
     const w = await withTasks($, on, [delegateRow({ model: 'gpt-6-astra', time_limit_ms: 180 * 60000 })], { delegate: args => (args[0] === 'show' ? { error: 'no show in this test' } : { cancelling: true }) })
     await w.clock.advance(12 * 60000)

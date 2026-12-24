@@ -138,7 +138,8 @@ export async function setupLocal(args, settings, { home = os.homedir(), reloadSe
   let written = null;
   if (writing) {
     const changes = setupChanges(type, args, inventory, discovered);
-    if (movesToNewUrl) changes[`${type}.key_env`] = null;
+    // The old address's key variable goes, unless one was found at the new one.
+    if (movesToNewUrl && !discovered.key_env) changes[`${type}.key_env`] = null;
     written = saveRunnerSettings({ changes, home, preview: args.preview === true });
   }
   // After a write the file changed: read it again so the proposal shows the new state.

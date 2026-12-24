@@ -1,6 +1,6 @@
 ---
 description: Ask Antigravity (Google) one question and return its answer. Not when the user says to delegate, or for project work or research over many sources - use consult:delegate
-argument-hint: "[--model <id>] [--effort low|medium|high|xhigh|max] [--image <path>] <prompt to send>"
+argument-hint: "[--model <id>] [--effort none|low|medium|high|xhigh|max] [--image <path>] <prompt to send>"
 allowed-tools: ["mcp__plugin_consult_consult__ask_agy", "mcp__plugin_consult_consult__agy_status"]
 ---
 
@@ -15,7 +15,7 @@ This is the default Google-side provider. `/consult:gemini` works only with a pa
 1. Read `$ARGUMENTS`. Parse optional flags from the start:
    - `--model <id>` -> set `model` (e.g. `gemini-4-carbon-low`, `gemini-4-neon-high`, `claude-opus-5-5-high`; `agy_status` lists them)
    - `--timeout <seconds>` (or `<n>m` for minutes, e.g. `15m`) -> set `timeout_s` in the tool args, 30-1800 seconds
-   - `--effort low|medium|high|xhigh|max` -> set `effort` (model-dependent; agy names the levels a model supports if one is refused)
+   - `--effort none|low|medium|high|xhigh|max` -> set `effort` (model-dependent; agy names the levels a model supports if one is refused)
    - Any image paths in the request (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`), or an explicit `--image <path>` flag -> collect into `images` and drop them from the prompt text. Never describe the image instead of attaching it.
    - Anything else is part of the prompt.
 2. If the remaining prompt is empty, ask: "What should I ask Antigravity?" and stop. Do not invent a prompt.
@@ -45,7 +45,7 @@ The `agy` subprocess runs headless. It auto-denies shell commands, but it CAN cr
 ## Notes
 
 - **Prompts travel via stdin, not argv**, so large inlined files are safe (no Windows command-line length limit).
-- **agy fronts non-Google models too** — `claude-opus-5-5-high`, `claude-sonnet-5-5-medium`, `gpt-oss-120b-medium` alongside the Gemini family. Call `agy_status` for the live list rather than guessing; ids encode an effort suffix.
+- **agy fronts non-Google models too** — `claude-opus-5-5-high`, `claude-sonnet-5-5-medium` alongside the Gemini family. Call `agy_status` for the live list rather than guessing; ids encode an effort suffix.
 - **Don't pass `--model` unless the user named one.** The CLI default is fine and model ids rotate.
-- **Every call carries a large built-in system prompt** (~31k input tokens even for a one-word question). Fast in wall-clock, not cheap in tokens.
+- **Every call carries a large built-in system prompt** (about 20,000–29,000 input tokens, even for a one-word question). Fast in wall-clock, not cheap in tokens.
 - `--effort` is redundant when the model id already encodes one (e.g. `gemini-4-neon-high`).

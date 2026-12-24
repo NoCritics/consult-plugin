@@ -73,6 +73,13 @@ describe('health', () => {
     expect(seen.statuses.at(-1)).toBe('codex ✓ agy ✓ local –')
   })
 
+  test('the status script is given the session root, not where a Bash cd went', async ($, on) => {
+    const { clock, seen } = world(on, { cwd: 'C:/proj/sub', root: 'C:/proj' })
+    await $.session.start({ cwd: 'C:/proj', surface: 'terminal', isInteractive: true })
+    await clock.advance(2000)
+    expect(seen.healthRuns[0]?.argv[2]).toBe('C:/proj')
+  })
+
   test('with local_model set, local is checked too', async ($, on) => {
     const { clock, seen } = world(on, {
       files: { 'C:/proj/.claude/consult.local.md': '---\nlocal_model: qwen3.5:9b\n---\n' },
@@ -149,6 +156,31 @@ describe('health', () => {
     expect(state.finished).toEqual([])
     expect(seen.statuses.at(-1)).toBe(undefined)
     expect((state.health as Health).showStartLine).toBe(false)
+  })
+
+  test("ask_local on another runner says nothing about the one in use, in the turn or backgrounded", async ($, on) => {
+    const { clock, seen } = world(on, { files: { 'C:/Users/me/.claude/consult.local.md': '---\nlocal_runner: ollama\n---\n' } })
+    const down = 'Error: local runner unreachable (ECONNREFUSED)'
+    answerConsult(on, clock, tool => (tool.endsWith('ask_local') ? { isError: true, result: down, text: down } : fixtures.CODEX_ANSWER))
+    await $.tool.call({ tool: `${CONSULT}ask_local`, tool_use_id: 'call-1', prompt: 'x', runner: 'llama-swap' })
+    await clock.settle()
+    expect(seen.statuses).toEqual([])
+    await $.tool.call({ tool: `${CONSULT}ask_local`, tool_use_id: 'call-2', prompt: 'x', runner: 'ollama' })
+    await clock.settle()
+    expect(seen.statuses.at(-1)).toBe('local ✗ runner not reachable')
+  })
+
+  test('ask_local on another runner, finishing in the background, says nothing about the one in use either', async ($, on) => {
+    const { clock, seen } = world(on, { files: { 'C:/Users/me/.claude/consult.local.md': '---\nlocal_runner: ollama\n---\n' } })
+    answerConsult(on, clock, fixtures.backgroundNotice('task1', 'ask_local'), { afterMs: 120000 })
+    const pending = $.tool.call({ tool: `${CONSULT}ask_local`, tool_use_id: 'call-1', prompt: 'x', runner: 'llama-swap' })
+    await clock.settle()
+    await clock.advance(120000)
+    await pending
+    await $.prompt.submit({ text: fixtures.taskNotification('task1', 'failed', 'local runner unreachable (ECONNREFUSED)'), wait: false, origin: { kind: 'task-notification' } })
+    await clock.settle()
+    await clock.advance(1000)
+    expect(seen.statuses).toEqual([])
   })
 
   test('a not-logged-in failure pins codex; a later answer clears it', async ($, on) => {

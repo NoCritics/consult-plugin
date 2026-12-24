@@ -221,9 +221,10 @@ export function frontmatterWarnings(text, { projectScope = false } = {}) {
 
 // The value on a `key: value` line, as parseFrontmatter reads it.
 function parseValue(rawValue) {
-  // A quoted value ends at its closing quote; otherwise ` # ...` is a trailing
-  // comment, as in YAML (a `#` with no space before it stays in the value).
-  const quoted = rawValue.match(/^(['"])(.*?)\1/);
+  // A value is quoted when only a ` # ...` comment may follow the closing quote:
+  // `"C:\...\x.exe" --config c.yaml` is a command, kept whole. Otherwise ` # ...`
+  // is a trailing comment, as in YAML (a `#` with no space before it stays in).
+  const quoted = rawValue.match(/^(['"])((?:(?!\1).)*)\1(?:\s+#.*)?$/);
   if (quoted) return quoted[2];
   const val = rawValue.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
   if (val === '' || val.toLowerCase() === 'null') return null;

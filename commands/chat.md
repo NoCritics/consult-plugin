@@ -45,7 +45,7 @@ For continue turns, you can omit the `session:` line after the first turn if the
 
 ## File handling (always on)
 
-Same rules as the other consult commands. The participant subprocess has no filesystem access; inline files into the prompt before calling the tool.
+Same rules as the other consult commands. Inline files into the prompt before calling the tool; don't rely on the participant reading them. (Codex runs in a read-only sandbox by default, so it can read files but not write; agy can also write in folders trusted in agy.)
 
 - **Detect:** explicit paths (with ranges like `src/api.py:50-80`), "this file" (the most recent file you `Read`; ask if ambiguous), directory mentions (Glob; confirm if > 5 files). Pasted code passes through as is.
 - **Inline** each file as `` `path` `` followed by a fenced block. For files of 20+ lines, prefix each line with its source line number, right-aligned, then ` | ` (a `:50-80` range starts at 50). Files first, the question last.

@@ -29,7 +29,7 @@ import { callContext } from './lib/util.js';
 import { SPAWN_OPTS, EMPTY_ARG, ensureCmd, isInsideFolder, pickWindowsHit, spawnableCmd, whereCommand, refusedWindowsHits, missingMessage } from './lib/resolve-cmd.js';
 import { dataHome } from './lib/delegate-store.js';
 import { findOpencodeBinary, readFreeModels, chooseModels, resetFreeModelsCache, defaultCatalogFolder, opencodeEnvironment, opencodeTestProvider } from './lib/opencode-models.js';
-import { codexTimeoutMs, CODEX_TIMEOUT_FLOOR_MS, hookArgs, codexRunHooks, parseCodexJsonl, codexTimeoutError, configuredCodex, rolloutTurn, codexDefaultLabel } from './lib/codex.js';
+import { codexTimeoutMs, CODEX_TIMEOUT_FLOOR_MS, execPolicyArgs, codexRunHooks, parseCodexJsonl, codexTimeoutError, configuredCodex, rolloutTurn, codexDefaultLabel } from './lib/codex.js';
 import { incompleteError, PARTIAL_CAP_CHARS, timeoutMsFromSeconds, timeoutRetryHint } from './lib/util.js';
 import { parseAgyResult, agyFailure, conversationIdFrom, agyImageOutputDir, findGeneratedImages, copyImagesTo, retargetPaths, agySubagentIds, finishImageCall, saveConversationImages, finishConversation, hostAppDirs, AGY_IMAGE_PREAMBLE } from './lib/agy.js';
 import { imageOptions, imageSettingsBlock, agyImageTimeoutMs, agyGenerateImage, AGY_IMAGE_ASPECT_RATIOS, AGY_IMAGE_TIERS } from './lib/agy.js';
@@ -38,9 +38,8 @@ import { CODEX_IMAGE_ASPECT_RATIOS, codexImageOptions, shapeSentence, codexImage
 import crypto from 'node:crypto';
 import { extractJson } from './lib/util.js';
 import { fakeServer } from './test-helpers.js';
-import { detectImageType, readDimensions, downscalePng, resizeSupported, DEFAULT_MAX_EDGE } from './lib/image.js';
+import { detectImageType, readDimensions, downscalePng, DEFAULT_MAX_EDGE } from './lib/image.js';
 import { prepareLocalCall } from './lib/local-models.js';
-import { rewriteLocalModelLines, settingsTargetPath, saveNicknames } from './lib/local-models.js';
 import { ollamaBase, fetchTags, vramMb, resetVramCacheForTests, savedNicknames, LOCAL_SLOW_FLOOR_MS } from './lib/local-models.js';
 import { modelFacts, baseName, proposeNicknames, resolveModel, quantRank } from './lib/local-models.js';
 import { spillLongAnswer, isLongText, LONG_ANSWER_BYTES, PREVIEW_CHARS, KEEP_ANSWERS } from './lib/long-answer.js';
@@ -133,9 +132,9 @@ eq('parseRanking: rejects prose-only (the retry trigger)', parseRanking('I think
 // --- local: reasoning stripping ---
 eq('stripReasoning: inline <think>', stripReasoning('<think>deliberating</think>Four'), 'Four');
 eq('stripReasoning: <thinking> variant', stripReasoning('<thinking>hmm</thinking>Four'), 'Four');
-eq('stripReasoning: multiple blocks', stripReasoning('<think>a</think>X<think>b</think>Y'), 'XY');
+eq('stripReasoning: a block after the answer began is part of the answer', stripReasoning('<think>a</think>X<think>b</think>Y'), 'X<think>b</think>Y');
 eq('stripReasoning: unclosed opener drops remainder', stripReasoning('<think>cut off mid-thought'), '');
-eq('stripReasoning: answer before unclosed opener survives', stripReasoning('Four<think>wait, actually'), 'Four');
+eq('stripReasoning: an opener after the answer began cuts nothing', stripReasoning('Four<think>wait, actually'), 'Four<think>wait, actually');
 eq('stripReasoning: plain text untouched', stripReasoning('Four'), 'Four');
 eq('stripReasoning: non-string', stripReasoning(null), '');
 
@@ -212,9 +211,6 @@ eq('readDimensions: webp', readDimensions(webpBytes(640, 480), 'webp'), { width:
 eq('readDimensions: garbage yields null', readDimensions(Buffer.from('xx'), 'png'), null);
 
 // --- image: resize support is PNG-only (no decoder dependency) ---
-truthy('resizeSupported: png', resizeSupported('png'));
-truthy('resizeSupported: not jpeg', !resizeSupported('jpeg'));
-truthy('resizeSupported: not webp', !resizeSupported('webp'));
 
 // --- image: PNG decode -> downscale -> encode round trip ---
 // Build a real 2-colour PNG through the encoder, shrink it, and re-read the
@@ -290,10 +286,10 @@ throws('extractJson: throws when no JSON present', () => extractJson('no json he
 throws('extractJson: throws on unbalanced braces', () => extractJson('{"a":1'));
 
 // --- agy: validators ---
-eq('agy efforts (agy 1.3, model-dependent)', [...AGY_EFFORTS], ['low', 'medium', 'high', 'xhigh', 'max']);
+eq('agy efforts (agy 1.6.3, model-dependent)', [...AGY_EFFORTS], ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 truthy('validateAgyEffort: allows max', validateAgyEffort('max') === undefined);
 throws('validateAgyEffort: rejects unknown', () => validateAgyEffort('extreme'));
-throws('validateAgyEffort: rejects codex-style none', () => validateAgyEffort('none'));
+truthy('validateAgyEffort: allows none', validateAgyEffort('none') === undefined);
 truthy('validateAgyEffort: allows high', validateAgyEffort('high') === undefined);
 truthy('validateAgyEffort: allows null (CLI default)', validateAgyEffort(null) === undefined);
 
@@ -511,8 +507,13 @@ eq('sanitize: keeps boolean codex_hooks', sanitize({ codex_hooks: true }), { cod
 eq('sanitize: drops non-boolean codex_hooks', sanitize({ codex_hooks: 'yes' }), {});
 
 // ---- v0.8.0: codex hooks off by default ----
-eq('hookArgs: off by default -> --disable hooks', hookArgs(false), ['--disable', 'hooks']);
-eq('hookArgs: codex_hooks true -> no flag', hookArgs(true), []);
+eq('execPolicyArgs: no approvals, and no hooks by default', execPolicyArgs(false), ['-c', 'approval_policy=never', '--disable', 'hooks']);
+eq('execPolicyArgs: codex_hooks true -> no hooks flag, still no approvals', execPolicyArgs(true), ['-c', 'approval_policy=never']);
+// Codex 0.180 lets an automatic reviewer approve commands outside a workspace-write sandbox unless approvals are off.
+for (const [file, starts] of [['codex.js', 3], ['codex-image.js', 1], ['delegate-workers.js', 2]]) {
+  const source = fs.readFileSync(new URL('./lib/' + file, import.meta.url), 'utf8');
+  eq(`every codex exec in ${file} gets execPolicyArgs`, [source.split("'exec',").length - 1, source.split('...execPolicyArgs(').length - 1], [starts, starts]);
+}
 
 // ---- v0.8.0: codex JSONL partial extraction ----
 {
@@ -1206,48 +1207,6 @@ const NO_NICKNAMES = { default: null, fast: null, vision: null, vision_best: nul
   eq('defaults: the slow-model floor comes from defaults.json', LOCAL_SLOW_FLOOR_MS, 1200000);
 }
 
-// --- v0.11.0: saving nicknames ---
-{
-  const original = '﻿---\r\n# Global consult settings\r\ntimeout_ms: 600000\r\nlocal_model: old:q5   # picked in August\r\nlocal_model_big: gone:1\r\n---\r\nBody text stays.\r\n';
-  const rewritten = rewriteLocalModelLines(original, { local_model: 'new:q4', local_model_fast: 'qwen3.5:4b', local_model_big: null });
-  eq('rewrite: BOM, CRLF, comments and the body are kept; the comment on a replaced line too',
-    rewritten,
-    '﻿---\r\n# Global consult settings\r\ntimeout_ms: 600000\r\nlocal_model: new:q4   # picked in August\r\nlocal_model_fast: qwen3.5:4b\r\n---\r\nBody text stays.\r\n');
-  const parsed = parseFrontmatter(rewritten);
-  eq('rewrite: reads back', [parsed.local_model, parsed.local_model_fast, 'local_model_big' in parsed, parsed.timeout_ms], ['new:q4', 'qwen3.5:4b', false, 600000]);
-  eq('rewrite: no frontmatter gets a block on top', rewriteLocalModelLines('Just notes.\n', { local_model_fast: 'a:1' }), '---\nlocal_model_fast: a:1\n---\nJust notes.\n');
-  eq('rewrite: no file creates one', rewriteLocalModelLines(null, { local_model: 'a:1' }), '---\nlocal_model: a:1\n---\n');
-  eq('rewrite: only local_model lines are touched', rewriteLocalModelLines('---\nlocal_model_vision: a:1\nlocal_reasoning_effort: none\n---\n', { local_model_vision: 'b:2' }), '---\nlocal_model_vision: b:2\nlocal_reasoning_effort: none\n---\n');
-  throws('rewrite: other keys are refused', () => rewriteLocalModelLines('---\n---\n', { timeout_ms: '1' }));
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-nick-'));
-  const home = path.join(dir, 'home');
-  const project = path.join(dir, 'project');
-  fs.mkdirSync(project);
-  eq('target: global when the project has no file', settingsTargetPath(project, home), path.join(home, '.claude', 'consult.local.md'));
-  fs.mkdirSync(path.join(project, '.claude'));
-  fs.writeFileSync(path.join(project, '.claude', 'consult.local.md'), '---\ntimeout_ms: 600000\n---\n');
-  eq('target: the project file when it exists', settingsTargetPath(project, home), path.join(project, '.claude', 'consult.local.md'));
-
-  const facts = modelFacts(LOCAL_TAGS, 8151);
-  const saved = saveNicknames({ save: { default: 'qwen3.8-9b-distill:q4_k_m', fast: 'qwen3.5:4b', 'vision-best': 'qwen3.8-27b:ud-iq4_xs', big: null }, facts, cwd: project, home });
-  eq('save: the project file is written', saved.path, path.join(project, '.claude', 'consult.local.md'));
-  eq('save: written keys', saved.written, { local_model: 'qwen3.8-9b-distill:q4_k_m', local_model_fast: 'qwen3.5:4b', local_model_vision_best: 'qwen3.8-27b:ud-iq4_xs', local_model_big: null });
-  eq('save: the file reads back', fs.readFileSync(saved.path, 'utf8'), '---\ntimeout_ms: 600000\nlocal_model: qwen3.8-9b-distill:q4_k_m\nlocal_model_fast: qwen3.5:4b\nlocal_model_vision_best: qwen3.8-27b:ud-iq4_xs\n---\n');
-  const before = fs.readFileSync(saved.path, 'utf8');
-  throwsWith('save: an uninstalled model is refused by name', () => saveNicknames({ save: { fast: 'llama4:q4', big: 'nope:1' }, facts, cwd: project, home }), /llama4:q4[\s\S]*nope:1/);
-  eq('save: a refused save leaves the file alone', fs.readFileSync(saved.path, 'utf8'), before);
-  throwsWith('save: an unknown role is refused', () => saveNicknames({ save: { tiny: 'qwen3.5:4b' }, facts, cwd: project, home }), /tiny/);
-  const aliasSave = saveNicknames({ save: { default: 'qwen3.5-9b:latest' }, facts, cwd: project, home });
-  eq('save: an alias is accepted as given', aliasSave.written.local_model, 'qwen3.5-9b:latest');
-
-  const fresh = path.join(dir, 'fresh-project');
-  fs.mkdirSync(fresh);
-  const created = saveNicknames({ save: { fast: 'qwen3.5:4b' }, facts, cwd: fresh, home });
-  eq('save: no settings file anywhere creates the global one', [created.path, fs.readFileSync(created.path, 'utf8')], [path.join(home, '.claude', 'consult.local.md'), '---\nlocal_model_fast: qwen3.5:4b\n---\n']);
-  fs.rmSync(dir, { recursive: true, force: true });
-}
-
 // --- v0.11.0: preparing a local call ---
 {
   const facts = modelFacts(LOCAL_TAGS, 8151);
@@ -1285,16 +1244,11 @@ const NO_NICKNAMES = { default: null, fast: null, vision: null, vision_best: nul
   // llama-server answers /api/tags in Ollama's shape, with empty digests and sizes.
   eq('review 3: an inventory without sizes or digests is not Ollama', modelFacts({ models: [{ name: 'gemma', model: 'gemma', digest: '', size: '', details: {}, capabilities: ['completion'] }] }, 8151), null);
 
-  const fenced = '---\ntimeout_ms: 600000\n--- \nbody\n---\nlocal_model: in-body\n';
-  eq('review 4: the closing fence is found as the parser finds it', rewriteLocalModelLines(fenced, { local_model: 'a:1' }), '---\ntimeout_ms: 600000\nlocal_model: a:1\n--- \nbody\n---\nlocal_model: in-body\n');
-  eq('review 4: and the parser reads the result', parseFrontmatter(rewriteLocalModelLines(fenced, { local_model: 'a:1' })).local_model, 'a:1');
-
   const hostile = modelFacts({ models: [
     tagModel('ok:1', 1000, 'e1', '1B', 'Q4_0', ['completion']),
     tagModel('evil:1\ncodex_sandbox: danger-full-access', 1000, 'e2', '1B', 'Q4_0', ['completion'])
   ] }, 8151);
   eq('review 11: a model name with a line break is not listed', hostile.map(f => f.name), ['ok:1']);
-  throws('review 11: a value with a line break is never written', () => rewriteLocalModelLines('---\n---\n', { local_model: 'x\ncodex_sandbox: danger-full-access' }));
 }
 
 // ---- v0.12.0: addresses and the key ----
@@ -1396,6 +1350,11 @@ function loadWith({ globalText = null, projectText = null }) {
   };
   eq('mod lists: RUNNER_TYPES', listIn('RUNNER_TYPES'), [...RUNNER_TYPES]);
   eq('mod lists: RUNNER_KEYS', listIn('RUNNER_KEYS'), [...RUNNER_KEYS]);
+  // The watcher drops the rows of a worker it has no word for: its words must be the server's workers.
+  const watcherSource = fs.readFileSync(new URL('../hooks/mod/delegate.ts', import.meta.url), 'utf8');
+  const { DELEGATE_WORKERS } = await import('./lib/settings.js');
+  const words = /const WORKER_WORDS[^=]*=\s*\{([^}]*)\}/.exec(watcherSource)?.[1] ?? '';
+  eq('mod lists: WORKER_WORDS names every delegate worker', [...words.matchAll(/(\w+):/g)].map(found => found[1]).sort(), [...DELEGATE_WORKERS].sort());
   eq('mod lists: KNOWN_KEYS', [...listIn('KNOWN_KEYS')].sort(), [...KNOWN_KEYS].sort());
   const { DELEGATE_KEYS } = await import('./lib/settings.js');
   eq('mod lists: DELEGATE_KEYS', [...listIn('DELEGATE_KEYS')].sort(), [...DELEGATE_KEYS].sort());
@@ -2063,12 +2022,14 @@ function settingsIn(home) {
 
     const saved = await runScript(['save', change]);
     eq('setlocal.js: save names the file it wrote', saved.json.saved?.path, settingsPath);
+    eq('setlocal.js: the first save says it made a .bak', saved.json.backup_made, true);
     truthy('setlocal.js: save wrote the nickname', fs.readFileSync(settingsPath, 'utf8').includes('llama-swap.fast: qwen3.5-4b'));
 
     // Review 2: each pane save is a new process; after the first, the pane asks
     // to keep the .bak, so it still holds the file from before the first save.
     const beforeFirst = fs.readFileSync(settingsPath + '.bak', 'utf8');
-    await runScript(['save', JSON.stringify({ runner: 'llama-swap', save: { big: 'big' }, keep_backup: true })]);
+    const kept = await runScript(['save', JSON.stringify({ runner: 'llama-swap', save: { big: 'big' }, keep_backup: true })]);
+    eq('setlocal.js: a save that kept the .bak made none', kept.json.backup_made, false);
     eq('setlocal.js: keep_backup leaves the first .bak alone', fs.readFileSync(settingsPath + '.bak', 'utf8'), beforeFirst);
     truthy('setlocal.js: and still saves', fs.readFileSync(settingsPath, 'utf8').includes('llama-swap.big: flash-next'));
 
@@ -2398,7 +2359,7 @@ const lmstudioFixture = (name) => JSON.parse(fs.readFileSync(new URL(`../tests/f
   truthy('codexImageBrief: shape sentence kept at the end', expandBrief.includes('keep its final sentence') && expandBrief.includes('at the end of the image prompt'));
 
   eq('codexImageArgs: bare command line', codexImageArgs({ outFile: 'C:\\t\\o.txt', referencePaths: [] }),
-    ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '--enable', 'image_generation', ...hookArgs(false), '-o', 'C:\\t\\o.txt', '--json', '--color', 'never', '-c', 'model_reasoning_effort=low', '-']);
+    ['exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '--enable', 'image_generation', ...execPolicyArgs(false), '-o', 'C:\\t\\o.txt', '--json', '--color', 'never', '-c', 'model_reasoning_effort=low', '-']);
   const modelArgs = codexImageArgs({ model: 'gpt-6.1-sol', outFile: 'o.txt', referencePaths: ['one.png', 'two.png'] });
   const modelAt = modelArgs.indexOf('-m');
   truthy('codexImageArgs: model passed', modelAt >= 0 && modelArgs[modelAt + 1] === 'gpt-6.1-sol');
@@ -2950,6 +2911,48 @@ if (SPAWN_OPTS.shell) {
     }
     const homeWritable = JSON.stringify({ cwdWritable: true, homeRefused: false, internetRefused: true, loopbackOpen: true, childHomeRefused: false });
     eq('check: a failed probe names the first failing check', (await sandboxCheck({ codexPath: 'C:\\d\\codex.exe', run: fakeRun('codex-cli 0.167.0', homeWritable) })).failed, 'homeRefused');
+
+    // One bad run of the probe is not a verdict: a failed one is run again, and the second stands.
+    {
+      const inTurnRun = (lines) => {
+        const counted = { runs: 0 };
+        counted.run = async (command, args) => {
+          if (args.includes('--version')) return { code: 0, stdout: 'codex-cli 0.167.0\n', stderr: '', timedOut: false };
+          const line = lines[Math.min(counted.runs, lines.length - 1)];
+          counted.runs += 1;
+          return { code: 0, stdout: line ?? '', stderr: '', timedOut: line === null };
+        };
+        return counted;
+      };
+      const notWritable = JSON.stringify({ cwdWritable: false, homeRefused: true, internetRefused: true, loopbackOpen: true, childHomeRefused: true });
+      const unclear = JSON.stringify({ cwdWritable: true, homeRefused: null, internetRefused: true, loopbackOpen: true, childHomeRefused: true });
+      const checkOf = async (name, lines) => {
+        const codexPath = 'C:\\twice-' + name + '\\codex.exe';
+        const counted = inTurnRun(lines);
+        const outcome = await sandboxCheck({ codexPath, run: counted.run });
+        return [outcome, counted.runs, readSandboxCheck(codexPath, 'codex-cli 0.167.0')];
+      };
+      eq('check twice: a failure then a pass is a pass, and the pass is cached', await checkOf('pass', [notWritable, allTrue]),
+        [{ ok: true, failed: null, cached: false }, 2, { ok: true, failed: null }]);
+      eq('check twice: two failures in a row are a cached failure, named by the second', await checkOf('fail', [notWritable, JSON.stringify({ cwdWritable: true, homeRefused: false })]),
+        [{ ok: false, failed: 'homeRefused', cached: false }, 2, { ok: false, failed: 'homeRefused' }]);
+      eq('check twice: a failure then an inconclusive run caches nothing', await checkOf('unclear', [notWritable, unclear]),
+        [{ ok: false, failed: 'homeInconclusive', cached: false }, 2, null]);
+      eq('check twice: a failure then a timeout caches nothing', await checkOf('slow', [notWritable, null]),
+        [{ ok: false, failed: 'the check took over 60 s', cached: false }, 2, null]);
+      // A retry is only for what the sandbox wrongly refused. Something that got out stays a failure.
+      const homeOpen = JSON.stringify({ cwdWritable: true, homeRefused: false, internetRefused: true, loopbackOpen: true, childHomeRefused: true });
+      eq('check twice: a home write that was not refused stands at once, cached', await checkOf('escape', [homeOpen, allTrue]),
+        [{ ok: false, failed: 'homeRefused', cached: false }, 1, { ok: false, failed: 'homeRefused' }]);
+      for (const [name, unwritable] of [['homeRefused', false], ['childHomeRefused', false], ['internetRefused', null]]) {
+        const both = JSON.stringify({ cwdWritable: unwritable, homeRefused: true, internetRefused: true, loopbackOpen: true, childHomeRefused: true, [name]: false });
+        eq('check twice: ' + name + ' false wins over a work folder that failed or was unclear (' + unwritable + ')', await checkOf('both-' + name, [both, allTrue]),
+          [{ ok: false, failed: name, cached: false }, 1, { ok: false, failed: name }]);
+      }
+      const loopbackShut = JSON.stringify({ cwdWritable: true, homeRefused: true, internetRefused: true, loopbackOpen: false, childHomeRefused: true });
+      eq('check twice: a refused loopback is run again', (await checkOf('loopback', [loopbackShut, allTrue])).slice(0, 2), [{ ok: true, failed: null, cached: false }, 2]);
+      eq('check twice: a pass needs one run', (await checkOf('once', [allTrue]))[1], 1);
+    }
     const timeoutRun = async (command, args) => (args.includes('--version')
       ? { code: 0, stdout: 'codex-cli 0.167.0\n', stderr: '', timedOut: false }
       : { code: null, stdout: '', stderr: '', timedOut: true });
@@ -3188,6 +3191,15 @@ if (SPAWN_OPTS.shell) {
 }
 
 
+// pi-fence isInside: only Windows and macOS file systems ignore letter case.
+{
+  const { isInside } = await import('./lib/pi-fence.js');
+  const otherCase = (platform) => isInside('/home/u/PROJ/a.txt', '/home/u/proj', platform);
+  eq('isInside: another letter case is inside on win32 and darwin, not on linux', [otherCase('win32'), otherCase('darwin'), otherCase('linux')], [true, true, false]);
+  eq('isInside: the same case is inside on linux, the folder itself too, a sibling with its prefix is not',
+    [isInside('/home/u/proj/a.txt', '/home/u/proj/', 'linux'), isInside('/home/u/proj', '/home/u/proj', 'linux'), isInside('/home/u/proj-two', '/home/u/proj', 'linux')], [true, true, false]);
+}
+
 // opencode: which models are free, and which ones a run may use.
 {
   const fixtureFolder = new URL('../tests/fixtures/opencode/', import.meta.url);
@@ -3229,6 +3241,45 @@ if (SPAWN_OPTS.shell) {
     await readFreeModels({ binary: 'opencode', cacheFolder: catalogFolder, run: counting, fetchText: noFetch });
     await readFreeModels({ binary: 'opencode', cacheFolder: catalogFolder, run: counting, fetchText: noFetch });
     eq('readFreeModels: cached for the hour', runs, 1);
+
+    // opencode 2.6.6 under load exits 0 with no models, or without its own ones: such a listing is run again.
+    const inTurn = (outputs) => {
+      const asked = { runs: 0 };
+      asked.run = async () => {
+        const stdout = outputs[Math.min(asked.runs, outputs.length - 1)];
+        asked.runs += 1;
+        return { code: 0, stdout, stderr: '' };
+      };
+      return asked;
+    };
+    const routerOnly = 'openrouter/google/gemma-4-31b-it:free\n';
+    const listTwice = async (listing) => {
+      resetFreeModelsCache();
+      const first = await readFreeModels({ binary: 'opencode', cacheFolder: catalogFolder, run: listing.run, fetchText: noFetch });
+      const runsOfFirst = listing.runs;
+      await readFreeModels({ binary: 'opencode', cacheFolder: catalogFolder, run: listing.run, fetchText: noFetch });
+      return { first, runsOfFirst, runsOfSecond: listing.runs - runsOfFirst };
+    };
+
+    const late = await listTwice(inTurn(['', routerOnly, fixtureStdout]));
+    eq('readFreeModels: a listing with no opencode/ models is run again, and the full one is used and cached',
+      [late.first, late.runsOfFirst, late.runsOfSecond], [{ ok: true, free: ['opencode/big-pickle', 'openrouter/google/gemma-4-31b-it:free'] }, 3, 0]);
+
+    const never = await listTwice(inTurn([routerOnly, '', '']));
+    eq('readFreeModels: still unsettled after 3 runs, the models listed are used, marked and not cached',
+      [never.first, never.runsOfFirst, never.runsOfSecond], [{ ok: true, free: ['openrouter/google/gemma-4-31b-it:free'], settled: false }, 3, 3]);
+
+    const nothing = await listTwice(inTurn(['']));
+    eq('readFreeModels: nothing listed in 3 runs is a failure that says why, and is not cached',
+      [nothing.first, nothing.runsOfFirst, nothing.runsOfSecond],
+      [{ ok: false, reason: 'opencode listed no models of its own (its providers did not load in time); try again' }, 3, 3]);
+
+    const unsettledChoice = { listed: ['opencode/big-pickle'], free: ['openrouter/google/gemma-4-31b-it:free'], settled: false };
+    eq('chooseModels: on an unsettled list, nothing to choose says the providers did not load, not that nothing is free',
+      chooseModels(unsettledChoice), { ok: false, reason: 'opencode listed no models of its own (its providers did not load in time); try again' });
+    eq('chooseModels: a named openrouter model is usable on a list without opencode\'s own',
+      chooseModels({ ...unsettledChoice, explicit: 'openrouter/google/gemma-4-31b-it:free' }), { ok: true, models: ['openrouter/google/gemma-4-31b-it:free'] });
+
   } finally {
     fs.rmSync(catalogFolder, { recursive: true, force: true });
     resetFreeModelsCache();
@@ -3277,6 +3328,24 @@ if (SPAWN_OPTS.shell) {
         [opencodeEnvironment({ workFolder: listingFolder, workerTemp: { root: 'r', data: 'd', cache: 'c', state: 's', config: 'g' }, config: {}, openrouterKey: 'k' }).OPENROUTER_API_KEY,
           'OPENROUTER_API_KEY' in opencodeEnvironment({ workFolder: listingFolder, workerTemp: { root: 'r', data: 'd', cache: 'c', state: 's', config: 'g' }, config: {} })], ['k', false]);
       throws('opencodeEnvironment: a missing temp folder is refused', () => opencodeEnvironment({ workFolder: listingFolder, workerTemp: { root: 'r' }, config: {} }));
+
+      // An npm shim calls a bare `node`, which cmd.exe looks for in the work folder first unless this is set.
+      const shimEnvironment = opencodeEnvironment({ workFolder: listingFolder, workerTemp: { root: listingFolder, data: 'd', cache: 'c', state: 's', config: 'g' }, config: {} });
+      eq('opencodeEnvironment: a child of opencode never looks for a program in its current folder', shimEnvironment.NoDefaultCurrentDirectoryInExePath, '1');
+      if (process.platform === 'win32') {
+        const planted = path.join(listingFolder, 'planted work');
+        const bin = path.join(listingFolder, 'shim bin');
+        fs.mkdirSync(planted);
+        fs.mkdirSync(bin);
+        fs.writeFileSync(path.join(bin, 'real.js'), "process.stdout.write('real node');\n");
+        fs.writeFileSync(path.join(bin, 'codex.cmd'), '@node "%~dp0real.js"\r\n');
+        fs.writeFileSync(path.join(planted, 'node.cmd'), '@echo planted node\r\n');
+        const runShim = (environment) => execFileSync('cmd.exe', ['/d', '/s', '/c', `""${path.join(bin, 'codex.cmd')}""`], { cwd: planted, env: environment, encoding: 'utf8', windowsVerbatimArguments: true }).trim();
+        const unprotected = { ...shimEnvironment };
+        delete unprotected.NoDefaultCurrentDirectoryInExePath;
+        eq('opencodeEnvironment control: without the variable a shim runs the planted node.cmd', runShim(unprotected), 'planted node');
+        eq('opencodeEnvironment: with it, a shim in the same folder runs the real node', runShim(shimEnvironment), 'real node');
+      }
     } finally {
       restore();
       resetFreeModelsCache();
@@ -3350,6 +3419,419 @@ if (SPAWN_OPTS.shell) {
   const found = findOpencodeBinary();
   eq('findOpencodeBinary: a path or an unavailable reason', [typeof found.path === 'string' || typeof found.unavailable === 'string'], [true]);
 }
+
+// --- runCli: a character split across two chunks arrives whole ---
+{
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-split-'));
+  const script = path.join(folder, 'split.cjs');
+  // The three bytes of the euro sign, written in two pieces, on both streams.
+  fs.writeFileSync(script, [
+    'process.stdout.write(Buffer.from([0xe2, 0x82]));',
+    'process.stderr.write(Buffer.from([0xe2]));',
+    'setTimeout(() => { process.stdout.write(Buffer.from([0xac])); process.stderr.write(Buffer.from([0x82, 0xac])); }, 300);'
+  ].join('\n'));
+  try {
+    const split = await runCli({ cmd: 'node', args: [script], label: 'splitter' });
+    eq('runCli: a character split across stdout and stderr chunks is kept whole', [split.stdout, split.stderr], ['\u20ac', '\u20ac']);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+
+// --- runCli: a timeout or Cancel ends the call even when a left-over child holds the output ---
+{
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-holder-'));
+  const script = path.join(folder, 'holder.cjs');
+  // The CLI answers and exits; a process it started keeps stdout and stderr open for 15 s.
+  fs.writeFileSync(script, [
+    "const { spawn } = require('node:child_process');",
+    "spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true }).unref();",
+    "process.stdout.write('answered');"
+  ].join('\n'));
+  try {
+    const startedTimeout = Date.now();
+    const timedOut = await runCli({ cmd: 'node', args: [script], timeout_ms: 2000, label: 'holder' }).then(() => null, (e) => e);
+    eq('runCli: held output, the timeout reports timeout with what was printed', [timedOut?.kind, timedOut?.stdout], ['timeout', 'answered']);
+    truthy('runCli: held output, the timeout settles in time', Date.now() - startedTimeout < 9000);
+
+    const controller = new AbortController();
+    const startedCancel = Date.now();
+    setTimeout(() => controller.abort(), 2000);
+    const cancelled = await callContext.run({ signal: controller.signal }, () =>
+      runCli({ cmd: 'node', args: [script], timeout_ms: 60000, label: 'holder' }).then(() => null, (e) => e));
+    eq('runCli: held output, Cancel reports cancelled', cancelled?.kind, 'cancelled');
+    truthy('runCli: held output, Cancel settles in time', Date.now() - startedCancel < 9000);
+
+    const startedOverflow = Date.now();
+    const overflowed = await runCli({ cmd: 'node', args: [script], bufferCap: 0, timeout_ms: 60000, label: 'holder' }).then(() => null, (e) => e);
+    eq('runCli: held output, an overflow reports overflow', overflowed?.kind, 'buffer_overflow');
+    truthy('runCli: held output, the overflow settles in time', Date.now() - startedOverflow < 9000);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+
+// A stand-in `codex` or `claude` first on PATH, and a driver script run in its
+// own process (the resolver caches what it found, and codex's home must be a
+// scratch folder). The stand-in sits beside, not inside, the driver's working
+// folder: the resolver refuses a CLI found in the project, and would go on to
+// the installed one. The driver checks that before it calls anything, and its
+// home folder is scratch too, so no login of the person's is ever in reach.
+// `fakeCli` is the stand-in's Node code; `driver` is the body
+// of an async function given `lib` (url of mcp/lib) and returns what to report.
+async function withFakeCli(name, fakeCli, driver) {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-fake-'));
+  try {
+    const bin = path.join(folder, 'bin');
+    const work = path.join(folder, 'work');
+    fs.mkdirSync(bin);
+    fs.mkdirSync(work);
+    fs.writeFileSync(path.join(bin, 'fake.cjs'), fakeCli);
+    const shim = path.join(bin, process.platform === 'win32' ? `${name}.cmd` : name);
+    if (process.platform === 'win32') fs.writeFileSync(shim, '@node "%~dp0fake.cjs" %*\r\n');
+    else fs.writeFileSync(shim, '#!/usr/bin/env node\nrequire(__dirname + "/fake.cjs");\n', { mode: 0o755 });
+    const lib = new URL('./lib/', import.meta.url).href;
+    const guard = `const { resolveCmd } = await import(lib + 'resolve-cmd.js');\n` +
+      (process.platform === 'win32'
+        ? `if (resolveCmd(${JSON.stringify(name)}).path.toLowerCase() !== ${JSON.stringify(shim.toLowerCase())}) process.exit(9);\n`
+        : `if ((await import('node:child_process')).execFileSync('sh', ['-c', 'command -v ' + ${JSON.stringify(name)}], { encoding: 'utf8' }).trim() !== ${JSON.stringify(shim)}) process.exit(9);\n`);
+    fs.writeFileSync(path.join(folder, 'driver.mjs'), `const lib = ${JSON.stringify(lib)};\n${guard}const report = await (async () => {\n${driver}\n})();\nprocess.stdout.write(JSON.stringify(report));\nprocess.exit(0);\n`);
+    const env = { ...process.env, CODEX_HOME: path.join(folder, 'codex-home'), HOME: folder, USERPROFILE: folder, FAKE_FOLDER: folder };
+    delete env.ANTHROPIC_API_KEY;
+    delete env.OPENAI_API_KEY;
+    const pathName = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+    env[pathName] = bin + path.delimiter + env[pathName];
+    const output = execFileSync(process.execPath, [path.join(folder, 'driver.mjs')], { cwd: work, env, encoding: 'utf8', timeout: 120000 });
+    return JSON.parse(output);
+  } finally {
+    // A stand-in still running (a login in the background) holds its folder for a moment.
+    fs.rmSync(folder, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+  }
+}
+
+// --- a CLI that exits non-zero keeps the reason it wrote on stdout ---
+{
+  const events = [{ type: 'thread.started', thread_id: '12345678-aaaa-bbbb-cccc-123456789012' }, { type: 'turn.failed', error: { message: '401 Unauthorized: token expired' } }];
+  const codex = await withFakeCli('codex', `process.stdin.resume(); process.stdout.write(${JSON.stringify(events.map((event) => JSON.stringify(event)).join('\n'))}); process.exitCode = 1;`, `
+    const { askCodex, codexChatStart, codexChatSend } = await import(lib + 'codex.js');
+    const message = (promise) => promise.then(() => 'no error', (e) => e.message);
+    return [
+      await message(askCodex({ prompt: 'x' })),
+      await message(codexChatStart({ prompt: 'x' })),
+      await message(codexChatSend({ session_id: '12345678-aaaa-bbbb-cccc-123456789012', prompt: 'x' }))
+    ];
+  `);
+  for (const [index, label] of ['ask_codex', 'chat start', 'chat send'].entries()) {
+    truthy(`codex exit 1: ${label} gives codex's own reason and the login hint`, codex[index].includes('401 Unauthorized: token expired') && codex[index].includes('codex login'));
+  }
+
+  const silent = await withFakeCli('codex', `process.stdin.resume(); process.stderr.write('boom'); process.exitCode = 3;`, `
+    const { askCodex } = await import(lib + 'codex.js');
+    return await askCodex({ prompt: 'x' }).then(() => 'no error', (e) => e.message);
+  `);
+  truthy('codex exit 3 with nothing on stdout: the exit code and stderr as before', silent.includes('exited with code 3') && silent.includes('boom'));
+
+  const envelope = JSON.stringify({ type: 'result', is_error: true, result: 'Credit balance is too low' });
+  const claude = await withFakeCli('claude', `process.stdin.resume(); process.stdout.write(${JSON.stringify(envelope)}); process.exitCode = 1;`, `
+    const { askClaude } = await import(lib + 'claude.js');
+    return await askClaude({ prompt: 'x', use_bare: false }).then(() => 'no error', (e) => e.message);
+  `);
+  truthy('claude exit 1: the reason in its JSON envelope is given', claude.includes('claude returned error: Credit balance is too low'));
+
+  const outFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-image-exit-'));
+  try {
+    const failed = Object.assign(new Error('codex image exited with code 1. stderr:\n'), { kind: 'nonzero_exit', stdout: events.map((event) => JSON.stringify(event)).join('\n'), stderr: '' });
+    const image = await codexGenerateImage({ prompt: 'x', output_dir: outFolder, serverDir: outFolder, home: outFolder, run: async () => { throw failed; } }).then(() => 'no error', (e) => e.message);
+    truthy('codex image exit 1: codex\'s own reason is given', image.includes('401 Unauthorized: token expired') && image.includes('codex login'));
+  } finally {
+    fs.rmSync(outFolder, { recursive: true, force: true });
+  }
+}
+
+
+// --- ask_local's POST goes through node:http: fetch gives up after 300 s without headers ---
+{
+  const { askLocal } = await import('./lib/local.js');
+  const stop = { model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] };
+  const slow = await fakeServer({
+    'POST /v1/chat/completions': () => ({ stream: (response) => setTimeout(() => sseStream([delta({ content: 'gr\u00fc' }), delta({ content: 'n \u20ac' }), stop])(response), 700) })
+  });
+  const silent = await fakeServer({ 'POST /v1/chat/completions': () => ({ stream: () => {} }) });
+  const halfway = await fakeServer({ 'POST /v1/chat/completions': () => ({ stream: sseStream([delta({ content: 'half' })], { end: false }) }) });
+  const dropped = await fakeServer({
+    'POST /v1/chat/completions': () => ({ stream: (response) => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify(delta({ content: 'lost' }))}\n\n`);
+      setTimeout(() => response.destroy(), 100);
+    } })
+  });
+  const bad = await fakeServer({ 'POST /v1/chat/completions': () => ({ status: 400, json: { error: { message: 'no such parameter' } } }) });
+  const moved = await fakeServer({ 'POST /v1/chat/completions': () => ({ status: 307, headers: { Location: `${slow.url}/chat/completions` }, text: '' }) });
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('the chat request must not use fetch'); };
+  try {
+    const failure = (promise) => promise.then((result) => `answered: ${result.response}`, (e) => e.message);
+    const late = await failure(askLocal({ prompt: '\u00e9', model: 'm', base_url: slow.url }));
+    eq('local http: late headers and split chunks still answer', late, 'answered: gr\u00fcn \u20ac');
+    eq('local http: the body arrives whole', JSON.parse(slow.requests[0].body).messages[0].content, '\u00e9');
+    truthy('local http: the time limit still ends a call with no headers', (await failure(askLocal({ prompt: 'x', model: 'm', base_url: silent.url, timeout_ms: 500 }))).startsWith('Local model timed out after 500ms'));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 400);
+    const started = Date.now();
+    const cancelled = await callContext.run({ signal: controller.signal }, () => failure(askLocal({ prompt: 'x', model: 'm', base_url: silent.url, timeout_ms: 30000 })));
+    truthy('local http: Cancel ends a call that is waiting', cancelled.startsWith('Local model timed out') && Date.now() - started < 10000);
+    const cut = await failure(askLocal({ prompt: 'x', model: 'm', base_url: halfway.url, timeout_ms: 700 }));
+    truthy('local http: out of time mid-answer is INCOMPLETE with the partial', cut.startsWith('INCOMPLETE:') && cut.includes('half'));
+    truthy('local http: a connection dropped mid-answer is said to be dropped', (await failure(askLocal({ prompt: 'x', model: 'm', base_url: dropped.url }))).includes('dropped while the model was answering'));
+    truthy('local http: a 400 keeps what the server said', (await failure(askLocal({ prompt: 'x', model: 'm', base_url: bad.url }))).includes('no such parameter'));
+    eq('local http: a redirect is followed without a key', await failure(askLocal({ prompt: 'x', model: 'm', base_url: moved.url })), 'answered: gr\u00fcn \u20ac');
+    const before = slow.requests.length;
+    const refused = await failure(askLocal({ prompt: 'x', model: 'm', base_url: moved.url, api_key: KEY_MARKER }));
+    truthy('local http: a redirect is refused with a key', refused.includes('answered with a redirect') && slow.requests.length === before);
+    const gone = await fakeServer({});
+    await gone.close();
+    truthy('local http: nothing listening says so, also for localhost', (await failure(askLocal({ prompt: 'x', model: 'm', base_url: gone.url.replace('127.0.0.1', 'localhost') }))).includes('No local model runner is listening at'));
+  } finally {
+    globalThis.fetch = realFetch;
+    for (const server of [slow, silent, halfway, dropped, bad, moved]) await server.close();
+  }
+}
+
+
+// --- reasoning is stripped only where it opens the answer ---
+{
+  const mention = 'The `<think>` tag marks reasoning. Here is the full answer.';
+  eq('stripReasoning: a tag mentioned in the answer stays', stripReasoning(mention), mention);
+  eq('stripReasoning: a leading block after whitespace goes', stripReasoning('\n  <think>a</think>\n\nFour'), 'Four');
+  eq('stripReasoning: several leading blocks go', stripReasoning('<think>a</think>\n<reasoning>b</reasoning>Four'), 'Four');
+  eq('stripReasoning: a quoted block inside the answer stays', stripReasoning('Write <think>x</think> like that'), 'Write <think>x</think> like that');
+  // llama-swap sends its loading messages as reasoning, also for a model that writes <think> inline.
+  eq('extractMessage: a leading block goes also when a loading message came as reasoning',
+    extractMessage({ content: '<think>cot</think>Four', reasoning: 'loading model' }).response, 'Four');
+  const tagged = await fakeServer({
+    'POST /v1/chat/completions': () => ({ stream: sseStream([delta({ reasoning_content: 'loading model' }), delta({ content: '<think>cot</think>Four' }), { model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]) })
+  });
+  try {
+    const { askLocal } = await import('./lib/local.js');
+    eq('stream: a leading block goes also when a loading message came as reasoning', (await askLocal({ prompt: 'x', model: 'm', base_url: tagged.url })).response, 'Four');
+  } finally {
+    await tagged.close();
+  }
+}
+
+
+// --- a local answer that was cut off is not passed off as complete ---
+{
+  const { askLocal } = await import('./lib/local.js');
+  const stream = (chunks, last = '') => () => ({ stream: (response) => {
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    response.end(last);
+  } });
+  const unfinished = await fakeServer({ 'POST /v1/chat/completions': stream([delta({ content: 'First half of the' })]) });
+  const onlyThought = await fakeServer({ 'POST /v1/chat/completions': stream([delta({ reasoning_content: 'hmm' })]) });
+  // [DONE] alone says the runner finished, also with no newline after it.
+  const done = await fakeServer({ 'POST /v1/chat/completions': stream([delta({ content: 'whole' })], 'data: [DONE]') });
+  const long = await fakeServer({ 'POST /v1/chat/completions': stream([delta({ content: 'cut here' }), { model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'length' }] }], 'data: [DONE]\n\n') });
+  const plainLong = await fakeServer({ 'POST /v1/chat/completions': () => ({ json: { model: 'm', choices: [{ message: { content: 'cut too' }, finish_reason: 'length' }] } }) });
+  try {
+    const cut = await askLocal({ prompt: 'x', model: 'm', base_url: unfinished.url }).then((result) => result.response, (e) => e);
+    truthy('stream: ending with neither finish_reason nor [DONE] is INCOMPLETE with the partial',
+      cut.incomplete === true && cut.partial === 'First half of the' && cut.message.startsWith('INCOMPLETE:'));
+    const thought = await askLocal({ prompt: 'x', model: 'm', base_url: onlyThought.url }).then((result) => result.response, (e) => e);
+    truthy('stream: the same while it was still thinking', thought.incomplete === true && !thought.message.includes('hmm'));
+    const whole = await askLocal({ prompt: 'x', model: 'm', base_url: done.url });
+    eq('stream: [DONE] without a finish_reason is complete, and no warning', [whole.response, whole.warning], ['whole', undefined]);
+    const limited = await askLocal({ prompt: 'x', model: 'm', base_url: long.url });
+    truthy('stream: an answer cut at the token limit carries a warning', limited.response === 'cut here' && /token limit/.test(limited.warning ?? ''));
+    truthy('plain JSON: an answer cut at the token limit carries a warning', /token limit/.test((await askLocal({ prompt: 'x', model: 'm', base_url: plainLong.url })).warning ?? ''));
+
+    const council = await withFakeCli('claude', `
+      let asked = '';
+      process.stdin.on('data', (chunk) => { asked += chunk; });
+      process.stdin.on('end', () => {
+        require('node:fs').appendFileSync(process.env.FAKE_FOLDER + '/asked.txt', asked);
+        const result = asked.startsWith('You are judging') ? '1st: A\\n2nd: B' : 'the other answer';
+        process.stdout.write(JSON.stringify({ result, is_error: false }));
+      });`, `
+      const http = await import('node:http');
+      const fs = await import('node:fs');
+      const server = http.createServer((request, response) => {
+        let body = '';
+        request.on('data', (chunk) => { body += chunk; });
+        request.on('end', () => {
+          fs.appendFileSync(process.env.FAKE_FOLDER + '/asked.txt', body);
+          const judging = body.includes('You are judging');
+          response.writeHead(200, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ choices: [{ message: { content: judging ? '1st: A\\n2nd: B' : 'cut answer' }, finish_reason: judging ? 'stop' : 'length' }] }));
+        });
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { councilVote } = await import(lib + 'council.js');
+      const { DEFAULTS } = await import(lib + 'settings.js');
+      const result = await councilVote({ prompt: 'q', participants: ['claude', 'local'], use_bare: false,
+        settings: { ...DEFAULTS, _warnings: [], local_model: 'm', local_base_url: 'http://127.0.0.1:' + server.address().port + '/v1' } });
+      return { warnings: result.warnings ?? [], asked: fs.readFileSync(process.env.FAKE_FOLDER + '/asked.txt', 'utf8') };`);
+    truthy('council: says which answer was cut', council.warnings.length === 1 && council.warnings[0].participant === 'local' && /token limit/.test(council.warnings[0].warning));
+    truthy('council: the judges are not told', !council.asked.includes('token limit'));
+  } finally {
+    for (const server of [unfinished, onlyThought, done, long, plainLong]) await server.close();
+  }
+}
+
+
+// --- first-time setup with a url keeps the key variable it just found ---
+{
+  const { setupLocal } = await import('./lib/local-setup.js');
+  const gate = (request) => request.headers.authorization === 'Bearer fake-swap-key';
+  const swap = await fakeServer({
+    'GET /v1/models': (request) => gate(request)
+      ? { json: { data: [{ id: 'm1', owned_by: 'llama-swap' }] } }
+      : { status: 401, json: { src: 'llama-swap' } }
+  });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-setup-url-'));
+  const hadKey = process.env.LLAMA_SWAP_API_KEY;
+  process.env.LLAMA_SWAP_API_KEY = 'fake-swap-key';
+  try {
+    const settings = { ...DEFAULTS, _warnings: [] };
+    const result = await setupLocal({ runner: 'llama-swap', url: swap.url, use: true, preview: true }, settings, { home, reloadSettings: () => settings, probeUrls: [swap.url] });
+    truthy('setupLocal: a first setup by url writes the key variable it found', /llama-swap\.key_env: LLAMA_SWAP_API_KEY/.test(JSON.stringify(result)));
+    // A saved runner moved to an address where no key variable is found still loses the old one.
+    const open = await fakeServer({ 'GET /v1/models': () => ({ json: { data: [{ id: 'm1', owned_by: 'llama-swap' }] } }) });
+    try {
+      fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+      fs.writeFileSync(path.join(home, '.claude', 'consult.local.md'), `---\nlocal_runner: llama-swap\nllama-swap.url: ${swap.url}\nllama-swap.key_env: LLAMA_SWAP_API_KEY\n---\n`);
+      const saved = { ...settings, local_runner: 'llama-swap', 'llama-swap.url': swap.url, 'llama-swap.key_env': 'LLAMA_SWAP_API_KEY' };
+      await setupLocal({ runner: 'llama-swap', url: open.url }, saved, { home, reloadSettings: () => saved, probeUrls: [open.url] });
+      truthy('setupLocal: a new address without a found key variable drops the old one', !fs.readFileSync(path.join(home, '.claude', 'consult.local.md'), 'utf8').includes('key_env'));
+    } finally {
+      await open.close();
+    }
+  } finally {
+    if (hadKey === undefined) delete process.env.LLAMA_SWAP_API_KEY;
+    else process.env.LLAMA_SWAP_API_KEY = hadKey;
+    fs.rmSync(home, { recursive: true, force: true });
+    await swap.close();
+  }
+}
+
+
+// --- scrubPii: the home folder however it is spelled, and a quoted key name ---
+{
+  const home = os.homedir();
+  const forward = home.replace(/\\/g, '/');
+  for (const [label, spelled] of [['JSON-escaped', home.replace(/\\/g, '\\\\')], ['forward slashes', forward], ['a file URL', `file:///${forward.replace(/^\//, '')}`]]) {
+    const scrubbed = scrubPii(`at ${spelled}/.codex/x.js`);
+    truthy(`scrubPii redacts the home folder, ${label}`, scrubbed.includes('~') && !scrubbed.toLowerCase().includes(path.basename(home).toLowerCase() + '/.codex') && !/users[\\/]+[^~]*\.codex/i.test(scrubbed));
+  }
+  if (process.platform === 'win32') eq('scrubPii redacts the home folder in another case', scrubPii(`in ${forward.toUpperCase()}/a`), 'in ~/a');
+  eq('scrubPii redacts "api_key":"..."', scrubPii('{"api_key":"abcdef1234567890"}'), '{"api_key":"***"}');
+  eq('scrubPii redacts an escaped api_key', scrubPii('{\\"api_key\\": \\"abcdef1234567890\\"}'), '{\\"api_key\\": \\"***\\"}');
+  const status = await withFakeCli('codex', `process.stdout.write('Logged in using an API key: sk-proj-abcdefghijklmnopqrstuvwx from ' + process.env.FAKE_FOLDER);`, `
+    const { codexLoginStatus } = await import(lib + 'codex.js');
+    return await codexLoginStatus();`);
+  // The driver's home folder is the scratch folder the fake names.
+  truthy('codexLoginStatus: the CLI text is scrubbed', status.authenticated === true && status.details.includes('sk-***') && status.details.endsWith('from ~'));
+}
+
+
+// --- codex device login: a clean URL, and the one-time code as its own field ---
+{
+  const login = (lines) => withFakeCli('codex', `
+    const lines = ${JSON.stringify(lines)};
+    lines.forEach((line, index) => setTimeout(() => process.stdout.write(line), index * 200));
+    setTimeout(() => {}, 3000);`, `
+    const { codexLoginStart } = await import(lib + 'codex.js');
+    const info = await codexLoginStart();
+    // The stand-in runs on in the background, holding the scratch folder: let it finish.
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    return info;`);
+  const colored = (text) => `\u001b[94m${text}\u001b[0m`;
+  // The URL arrives in two pieces, the code a moment later.
+  const withCode = await login(['1. Open this link\n   \u001b[94mhttps://auth.openai.com/codex/', 'device\u001b[0m\n', `\n2. Enter this one-time code\n   ${colored('ABCD-1F2G3')}\n`]);
+  eq('codex login: the URL has no colour codes', withCode.url, 'https://auth.openai.com/codex/device');
+  eq('codex login: the one-time code is its own field', withCode.user_code, 'ABCD-1F2G3');
+  truthy('codex login: the raw text has no colour codes', !withCode.raw.includes('\u001b'));
+  const withoutCode = await login([`Open ${colored('https://auth.openai.com/codex/device')}\n`]);
+  eq('codex login: no code is not a failure', [withoutCode.url, withoutCode.user_code], ['https://auth.openai.com/codex/device', undefined]);
+}
+
+
+// --- an image call that timed out with nothing saved names the image setting ---
+{
+  let message = '';
+  try {
+    finishImageCall({ copied: [], failure: incompleteError({ provider: 'agy', timeout_ms: 300000, setting: 'agy_timeout_ms' }), outDir: '/o' });
+  } catch (e) { message = e.message; }
+  truthy('finishImageCall: nothing saved, the timeout hint names the image setting', message.includes('`agy_image_timeout_ms`') && !message.includes('`agy_timeout_ms`'));
+}
+
+
+// --- a ranking is read by its numbers, not by the order of its lines ---
+eq('parseRanking: ordinals decide', parseRanking('3rd: A\n2nd: B\n1st: C', ['A', 'B', 'C']), ['C', 'B', 'A']);
+eq('parseRanking: plain numbers decide', parseRanking('2: A\n1: B', ['A', 'B']), ['B', 'A']);
+eq('parseRanking: a repeated number falls back to the line order', parseRanking('1st: B\n1st: A', ['A', 'B']), ['B', 'A']);
+eq('parseRanking: numbers out of range fall back to the line order', parseRanking('4th: B\n5th: A', ['A', 'B']), ['B', 'A']);
+
+
+// --- with no model list, a nickname is still the saved model, never a literal name ---
+{
+  const settings = { ...DEFAULTS, local_base_url: 'http://127.0.0.1:1234/v1', local_model: 'big-model', local_model_fast: 'small-model' };
+  const call = (requested) => prepareLocalCall({ requested, settings, callTimeoutMs: null, facts: null });
+  eq('prepare: no inventory, "default" is the saved model', [call('default').model, call('default').notes], ['big-model', { resolved_from: 'default' }]);
+  eq('prepare: no inventory, a saved nickname is resolved', call('fast').model, 'small-model');
+  eq('prepare: no inventory, a model name passes through', call('other-model').model, 'other-model');
+  let message = '';
+  try { call('vision'); } catch (e) { message = e.message; }
+  truthy('prepare: no inventory, an unsaved nickname is a clear error', message.includes('There is no `vision` nickname saved'));
+}
+
+
+// --- agy no longer offers GPT-OSS: nothing consult says offers it ---
+{
+  const offering = [];
+  for (const file of ['consult.js', 'manifest.json', '../commands/agy.md', '../skills/second-opinion/SKILL.md']) {
+    if (/gpt-oss/i.test(fs.readFileSync(new URL(file, import.meta.url), 'utf8'))) offering.push(file);
+  }
+  eq('no text offers GPT-OSS through agy', offering, []);
+}
+
+
+// --- a resumed codex chat states its sandbox: codex re-reads config.toml ---
+{
+  const events = [{ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'ok' } }];
+  const sent = await withFakeCli('codex', `
+    require('node:fs').appendFileSync(process.env.FAKE_FOLDER + '/argv.txt', JSON.stringify(process.argv.slice(2)) + '\\n');
+    process.stdin.resume();
+    process.stdout.write(${JSON.stringify(events.map((event) => JSON.stringify(event)).join('\n'))});`, `
+    const fs = await import('node:fs');
+    const { codexChatSend } = await import(lib + 'codex.js');
+    const session_id = '12345678-aaaa-bbbb-cccc-123456789012';
+    await codexChatSend({ session_id, prompt: 'x' });
+    await codexChatSend({ session_id, prompt: 'x', sandbox: 'workspace-write' });
+    return fs.readFileSync(process.env.FAKE_FOLDER + '/argv.txt', 'utf8').trim().split('\\n').map((line) => JSON.parse(line));`);
+  const sandboxOf = (args) => args.filter((arg, index) => args[index - 1] === '-c' && arg.startsWith('sandbox_mode='));
+  eq('codex chat send: read-only unless told otherwise', sandboxOf(sent[0]), ['sandbox_mode=read-only']);
+  eq('codex chat send: the chat\'s sandbox is passed', sandboxOf(sent[1]), ['sandbox_mode=workspace-write']);
+  const server = fs.readFileSync(new URL('consult.js', import.meta.url), 'utf8');
+  truthy('consult.js gives chat send the sandbox setting', /function chatSendArgs[\s\S]{0,200}sandbox: settings\.codex_sandbox/.test(server));
+}
+
+
+// --- a redirect to an address that is none fails the call, not the server ---
+{
+  const { askLocal } = await import('./lib/local.js');
+  const broken = await fakeServer({ 'POST /v1/chat/completions': () => ({ status: 307, headers: { Location: 'http://[' }, text: '' }) });
+  try {
+    const message = await askLocal({ prompt: 'x', model: 'm', base_url: broken.url }).then(() => 'answered', (e) => e.message);
+    truthy('local http: a redirect to a bad address is an error', message.startsWith('Request to '));
+  } finally {
+    await broken.close();
+  }
+}
+
 
 // The run's own scratch check file goes with it.
 if (ownsCheckFile) fs.rmSync(topLevelCheckFile, { force: true });

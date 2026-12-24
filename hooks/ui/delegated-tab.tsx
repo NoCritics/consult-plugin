@@ -51,9 +51,9 @@ import type { OpenAction } from '../mod/open'
 
 type Table = ReturnType<EngineInterface['ui']['resolve']>
 
+// The narrowest worker column; a longer worker name (opencode) widens it for every row.
 const WORKER_COLUMN = 5
-// A row's mark and worker, and the gaps between its cells.
-const LEAD_WIDTH = 2 + WORKER_COLUMN
+// The gaps between a row's cells.
 const GAP = 2
 const ELAPSED_COLUMN = 5
 // The where cell: `copy` or `here`. Panes narrower than this leave it out,
@@ -82,7 +82,7 @@ const STOPPING_LABEL = 'Stopping…'
 const SETTING_COLUMN = 25
 const TABLE_INDENT = 2
 const TABLE_LABELS: Record<(typeof TABLE_ROWS)[number], string> = { code: 'code', research_review: 'research & review', private: 'private' }
-// agy and Local are held in the project folder, or let go anywhere.
+// agy, Local and opencode are held in the project folder, or let go anywhere.
 const WORKER_FENCE_OPTIONS = [
   { value: 'fenced', label: 'fenced' },
   { value: 'none', label: 'anywhere' },
@@ -195,10 +195,12 @@ export function drawDelegatedTab($: EngineInterface, table: Table, surface: stri
     if (doing === 'cancel' || doing === 'clear') return busyText(doing)
     return stateLabel(row, isLongLabel)
   }
+  let workerColumn = WORKER_COLUMN
   let longestTitle = MIN_TITLE
   let longestState = MIN_STATE
   let longestButton = 0
   for (const row of rows) {
+    workerColumn = Math.max(workerColumn, row.worker.length)
     longestTitle = Math.max(longestTitle, titleOf(row).length)
     // A running action's text is cut to the cell the labels make, so it never moves the other cells.
     longestState = Math.max(longestState, stateLabel(row, isLongLabel).length)
@@ -206,13 +208,15 @@ export function drawDelegatedTab($: EngineInterface, table: Table, surface: stri
     if (button !== null) longestButton = Math.max(longestButton, BUTTON_LABELS[button].length + BUTTON_CHROME)
   }
   const buttonCell = longestButton === 0 ? 0 : GAP + longestButton
+  // A row's mark and worker.
+  const leadWidth = 2 + workerColumn
   let titleCell: number
   let stateCell = longestState
   if (isNarrow) {
     // Line one is mark, worker, title and button; the state, where and time are line two.
-    titleCell = Math.max(MIN_TITLE, Math.min(longestTitle, width - LEAD_WIDTH - GAP - buttonCell))
+    titleCell = Math.max(MIN_TITLE, Math.min(longestTitle, width - leadWidth - GAP - buttonCell))
   } else {
-    const otherCells = LEAD_WIDTH + GAP + GAP + GAP + WHERE_COLUMN + 1 + ELAPSED_COLUMN + buttonCell
+    const otherCells = leadWidth + GAP + GAP + GAP + WHERE_COLUMN + 1 + ELAPSED_COLUMN + buttonCell
     titleCell = Math.min(longestTitle, maxTitle, width - otherCells - stateCell)
     if (titleCell < MIN_TITLE) {
       titleCell = MIN_TITLE
@@ -239,6 +243,7 @@ export function drawDelegatedTab($: EngineInterface, table: Table, surface: stri
     const kind = confirmKindFor(row)
     let question = `Discard "${title}"? Its changes will be lost.`
     if (kind === 'conflict') question = `Discard "${title}"? Its merged changes stay in the project; the copy and its branch consult/${row.id} are removed.`
+    if (kind === 'partly') question = `Discard "${title}"? What was merged stays in the project; the rest goes, with the copy and its branch consult/${row.id}.`
     if (kind === 'clear') question = `Clear "${title}"? Its edits stay in the project; only the task's record goes.`
     if (kind === 'unread') question = `Clear "${title}"? Claude hasn't read its result.`
     return (
@@ -334,7 +339,7 @@ export function drawDelegatedTab($: EngineInterface, table: Table, surface: stri
     // The worker and the title are one press: the task's name opens its details.
     const name = (
       <Button key={`delegated:row:${row.id}`} plain onPress={() => selectRow($, row.id)}>
-        {row.worker.padEnd(WORKER_COLUMN)}
+        {row.worker.padEnd(workerColumn)}
         {' '.repeat(GAP)}
         <Text bold={isSelected}>{title}</Text>
       </Button>
@@ -553,7 +558,7 @@ export function drawDelegatedTab($: EngineInterface, table: Table, surface: stri
   return (
     <Box flexDirection="column" width={width}>
       {errorLine}
-      {rows.length === 0 && <Text dimColor wrap="wrap">No delegated tasks yet. Ask Claude to hand a task to Codex, agy or a local model.</Text>}
+      {rows.length === 0 && <Text dimColor wrap="wrap">No delegated tasks yet. Ask Claude to hand a task to Codex, agy, opencode or a local model.</Text>}
       {rows.map(row => drawRow(row))}
       {/* Narrow, the focus ring and the pointer invert the task's name: that is the hint. */}
       {rows.length > 0 && !isNarrow && view.selectedId === null && <Text dimColor>press a task for its summary, folder and log</Text>}

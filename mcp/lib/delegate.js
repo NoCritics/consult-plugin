@@ -1,5 +1,5 @@
-// The delegate tools Claude calls: hand a background task to Codex, agy or a
-// local model, watch it, read its result, merge its copy, follow it up, cancel
+// The delegate tools Claude calls: hand a background task to Codex, agy, opencode
+// or a local model, watch it, read its result, merge its copy, follow it up, cancel
 // it. Everything underneath (the task store, routing, git copies and merge,
 // worker command lines, the supervisor, local admission, usage limits) lives in
 // the other delegate-*.js modules; this file wires them into tools.
@@ -25,7 +25,7 @@ import { NICKNAME_SPELLINGS } from './local-models.js';
 import { WORKER_ALIASES, parseWorkerWord, workerForKind } from './delegate-route.js';
 import { requireModelId, refuseInConsultFolder, workerLabel } from './delegate-workers.js';
 import { lastLimits, limitPolicy } from './delegate-limits.js';
-import { isOutside, gitState, decideLocation, setupAllowed, setupGit, makeCopy, uncommittedCount, removeCopy, changedFiles, diffStat, mergeCopy } from './delegate-git.js';
+import { isOutside, gitState, decideLocation, setupAllowed, setupGit, makeCopy, uncommittedCount, removeCopy, changedFiles, diffStat, mergeCopy, isCopyIncomplete, isPermanentSkip, pinMergedCommit } from './delegate-git.js';
 import {
   dataHome, taskFolder, createTask, readTask, updateTask, updateTaskWhen, scanTasks, listTasks, indexRow,
   projectKey, projectSettings, taskFence, narrowerFence, saveProjectSettings, withLockFolder, removeTaskWhen, unmergedBase, isSupervisorLive, ACTIVE_STATES
@@ -55,7 +55,7 @@ export const DELEGATE_ROUTING_TEXT =
 export const ASK_DELEGATE_NOTE =
   'This is for one bounded question: one prompt, one text reply. When the user says to delegate (even a quick question), or wants work on the project (fix, write or edit files, run, debug, investigate), inspection of project folders, or research over many sources, use `delegate` instead; a longer timeout_s is no substitute.';
 
-export const GIT_SETUP_QUESTION =
+const GIT_SETUP_QUESTION =
   'This project has no git; a separate copy needs it. Set it up (`git init`, a `.gitignore`, a first commit)? Otherwise workers edit here.';
 
 const KINDS = ['code', 'research', 'review', 'private', 'other'];
@@ -166,7 +166,7 @@ export const DELEGATE_TOOLS = [
     description:
       'Apply a finished (done or held) write task\'s copy to the project\'s working files, without touching git\'s index or committing anything. Only from a session of the task\'s own project. ' +
       'Returns what was applied, the files that clash (left with conflict markers: resolve them with both sides in view and tell the user), skipped files, and `held` files: files that run or configure tools are NOT applied; ' +
-      'their versions sit beside them as <file>.task and you must ask the user before applying any of them (by your own edits, on their yes). A clean merge removes the copy and keeps the branch consult/<id>.',
+      'their versions sit beside them as <file>.task and you must ask the user before applying any of them (by your own edits, on their yes). A clean merge removes the copy and keeps the branch consult/<id>. When files could not be applied the task stays done: call it again once the note\'s reasons are dealt with.',
     inputSchema: { type: 'object', properties: { id: ID_PROPERTY }, required: ['id'] }
   },
   {
@@ -247,8 +247,15 @@ function modelSwitchNote(task) {
   return `Switched models on a rate limit: ${task.model_switches.join('; ')}.`;
 }
 
+// A task's row as delegate_status shows it: the index's, plus how many of its files a merge has still to apply.
+function statusRow(task) {
+  const row = indexRow(task);
+  if (filesLeft(task) > 0) row.files_left = filesLeft(task);
+  return row;
+}
+
 function taskView(task) {
-  const view = indexRow(task);
+  const view = statusRow(task);
   view.kind = task.kind ?? null;
   view.effort = task.effort ?? null;
   view.branch = task.branch ?? null;
@@ -276,6 +283,8 @@ export function limitsView(workers, now = Date.now()) {
 export function needsAttention(task) {
   if (ACTIVE_STATES.includes(task.state)) return true;
   if (['held', 'paused-limit'].includes(task.state)) return true;
+  // Reported or not: the task is not finished while a merge can still apply files of it.
+  if (filesLeft(task) > 0) return true;
   // The merge that left the conflict reported it (reported_at); it is listed again only if it never was.
   if (task.state === 'conflict') return task.reported_at === null;
   return task.reported_at === null && task.state !== 'merged' && task.state !== 'cancelled';
@@ -371,7 +380,7 @@ async function checkOpencode(model, context, folders) {
   } catch (error) {
     throw new Error(`opencode cannot run: ${error.message}.`);
   }
-  const chosen = chooseModels({ listed: choices.listed, explicit: model, free: choices.free });
+  const chosen = chooseModels({ listed: choices.listed, explicit: model, free: choices.free, settled: free.settled });
   if (!chosen.ok) throw new Error(`opencode cannot run: ${chosen.reason}.`);
 }
 
@@ -598,7 +607,7 @@ async function statusTool(args, context) {
   }
   const rows = [];
   for (const task of listTasks({ project: context.project })) {
-    if (needsAttention(task)) rows.push(indexRow(task));
+    if (needsAttention(task)) rows.push(statusRow(task));
   }
   return { tasks: rows, limits: limitsView(TOOL_LIMIT_WORKERS) };
 }
@@ -608,7 +617,7 @@ async function listTool(args, context) {
   const rows = [];
   for (const task of tasks) {
     if (rows.length >= MAX_LISTED_TASKS) break;
-    rows.push(indexRow(task));
+    rows.push(statusRow(task));
   }
   const result = { tasks: rows, limits: limitsView(TOOL_LIMIT_WORKERS) };
   if (tasks.length > rows.length) result.total = tasks.length;
@@ -630,6 +639,56 @@ function resultNote(task) {
   if (task.state === 'held') return 'Held for review: show the user the result and the diff, and merge only when they agree.';
   if (task.state === 'conflict') return 'The merge left conflicts; see `merge`. Resolve the markers with both sides in view and tell the user.';
   return undefined;
+}
+
+// Whether delegate_merge takes a task in this state. `merged` is final, except that a version
+// before 0.19 marked a task merged while files of it could still be applied.
+function isMergeable(task) {
+  if (MERGE_STATES.includes(task.state)) return true;
+  return (task.state === 'conflict' || task.state === 'merged') && hasFilesToRetry(task);
+}
+
+// The worker session a follow-up resumes, or null when none was recorded.
+function sessionToResume(task) {
+  const session = task.worker === 'local' ? task.pi_session : task.worker_session;
+  return typeof session === 'string' && session !== '' ? session : null;
+}
+
+// What can be done about the files no merge applied, naming only calls that take the task as it is now.
+function unappliedAdvice(task) {
+  const hasCopy = task.copy_removed !== true && typeof task.worktree === 'string' && fs.existsSync(task.worktree);
+  if (hasFilesToRetry(task)) {
+    if (ACTIVE_STATES.includes(task.state)) return 'They are still to be merged when this run has ended.';
+    if (isMergeable(task)) return 'delegate_merge tries them again once what was in the way is gone.';
+    if (SEND_STATES.includes(task.state) && sessionToResume(task) !== null && hasCopy && !isCopyIncomplete(task.worktree)) {
+      return `A ${task.state} task is not merged: send it a follow-up with delegate_send, and merge it when that run is done; or take them from its copy at ${task.worktree}.`;
+    }
+  }
+  if (hasCopy) return `Take them from its copy at ${task.worktree}.`;
+  return `Its copy is gone; git still has them in commit ${task.merged_commit ?? task.end_commit}.`;
+}
+
+// What an earlier merge left undone, or undefined. While there is any of it the copy stays:
+// `changed` counts from that merge and does not show it.
+async function leftToMergeNote(task) {
+  const notes = [];
+  const unapplied = unappliedFiles(task);
+  if (unapplied.length > 0) {
+    notes.push(`Not applied to the project by the last merge: ${unapplied.map((entry) => entry?.path).join(', ')}. ${unappliedAdvice(task)}`);
+  }
+  const held = heldFiles(task);
+  if (held.length > 0) notes.push(`Held by an earlier merge, NOT applied (they run or configure tools; only on the user's yes): ${held.map((entry) => entry?.path).join(', ')}.`);
+  // A conflict's own note says it already.
+  if (task.state !== 'conflict') {
+    let marked;
+    try {
+      marked = await markedFiles(task);
+    } catch (_) {
+      marked = conflictPaths(task);
+    }
+    if (marked.length > 0) notes.push(`Conflict markers of the last merge are still in ${marked.join(', ')}: resolve them with both sides in view.`);
+  }
+  return notes.length === 0 ? undefined : notes.join(' ');
 }
 
 const OTHER_CHANGES_NAMED = 10;
@@ -687,19 +746,27 @@ async function resultTool(args, context) {
       note = `${note ? `${note} ` : ''}Could not read what the copy changed: ${error.message}`;
     }
   }
-  if (Array.isArray(output.changed) && output.changed.length === 0 && MERGE_STATES.includes(task.state) && task.worktree && task.copy_removed !== true) {
+  const leftNote = await leftToMergeNote(task);
+  if (leftNote !== undefined) note = `${note ? `${note} ` : ''}${leftNote}`;
+  if (leftNote === undefined && Array.isArray(output.changed) && output.changed.length === 0 && MERGE_STATES.includes(task.state) && task.worktree && task.copy_removed !== true) {
     // Once a merge applied part of the task, its branch is the undo for that: only a copy never merged loses it.
-    const wasMerged = typeof task.merged_commit === 'string' && task.merged_commit !== '';
+    const wasMerged = wasMergedBefore(task);
     const nothingNew = wasMerged ? 'The task changed nothing since its earlier merge' : 'The task changed no files';
     if (!inOwnProject) {
       note = `${nothingNew}. Its copy is left for a session in ${task.project} to remove.`;
     } else {
+      const claimed = claimUnchanged(task, 'removal');
       try {
+        if (claimed === null) throw new Error('it is in use by another call: a follow-up, a merge or a clear');
         await (context.removeCopy ?? removeCopy)(task.project, task, { keepBranch: wasMerged });
-        task = updateTask(task.id, wasMerged ? { worktree: null, copy_removed: true } : { worktree: null, branch: null, copy_removed: true });
+        const removal = wasMerged ? { worktree: null, copy_removed: true } : { worktree: null, branch: null, copy_removed: true };
+        const removed = updateTaskWhen(task.id, (current) => (holdsClaim(current, claimed.clearing_token) ? { ...removal, ...NO_CLAIM } : null));
+        if (removed === null) throw new Error('another call took the task over meanwhile');
+        task = removed;
         output.branch = task.branch ?? null;
         note = wasMerged ? `${nothingNew}; its copy was removed and the branch ${task.branch} is kept as the undo.` : 'The task changed no files; its copy and branch were removed.';
       } catch (error) {
+        if (claimed !== null) releaseClear(task.id, claimed.clearing_token);
         note = `${nothingNew}, but its copy could not be removed (${error.message}); it is tried again at the next result.`;
       }
     }
@@ -712,11 +779,51 @@ async function resultTool(args, context) {
     if (policy.level !== 'ok') output.limit_note = policy.note;
   }
   if (note !== undefined) output.note = note;
-  if (inOwnProject && !ACTIVE_STATES.includes(task.state)) updateTask(task.id, { reported_at: Date.now() });
+  // Not when a follow-up was sent meanwhile: its result is not this one, and nobody has seen it.
+  if (inOwnProject && !ACTIVE_STATES.includes(task.state) && readTask(task.id) !== null) {
+    updateTaskWhen(task.id, (current) => (isSameRun(current, task) ? { reported_at: Date.now() } : null));
+  }
   return output;
 }
 
 // ---- merge ----
+
+// A copy that lost files must not be worked in or merged: the missing files would be deleted from the project.
+function refuseIncompleteCopy(task) {
+  if (!isCopyIncomplete(task.worktree)) return;
+  throw new Error(`Task ${task.id}'s copy at ${task.worktree} is incomplete (its .git file is missing, as after a removal that stopped halfway), so consult neither works in it nor merges it: its missing files would be deleted from the project. Nothing was changed. The branch ${task.branch} has the project as the task found it; take what you need from the copy by hand, or start a new task.`);
+}
+
+// The files no merge has applied yet: [{ path, base, permanent? }]. `permanent` marks one that no
+// later merge can apply either (a symlink, a path outside the project); its copy is still kept.
+function unappliedFiles(task) {
+  return Array.isArray(task.unmerged_paths) ? task.unmerged_paths : [];
+}
+
+// How many of them a later merge can still apply; the tab and delegate_status show it.
+export function filesLeft(task) {
+  return unappliedFiles(task).filter((entry) => entry?.permanent !== true).length;
+}
+
+function hasFilesToRetry(task) {
+  return filesLeft(task) > 0;
+}
+
+// The files earlier merges held back (they run or configure tools). A later merge counts from what
+// was merged before and a follow-up clears merge_result, so they have a field of their own.
+function heldFiles(task) {
+  if (Array.isArray(task.held_files)) return task.held_files;
+  return Array.isArray(task.merge_result?.held) ? task.merge_result.held : [];
+}
+
+// Adds to `merged` the files held by earlier merges that this one did not come across, so its reply and the record still name them.
+function addEarlierHeld(merged, earlierHeld) {
+  for (const entry of earlierHeld) {
+    if (typeof entry?.path !== 'string' || merged.held.some((held) => held.path === entry.path)) continue;
+    merged.held.push(entry);
+    if (entry.task_copy) merged.task_copies.push({ path: entry.path, task_copy: entry.task_copy });
+  }
+}
 
 function mergeNotes(result, task, copyKept) {
   const notes = [];
@@ -729,29 +836,34 @@ function mergeNotes(result, task, copyKept) {
   if (result.conflicts.length > 0) {
     notes.push(`Resolve the conflict markers in ${result.conflicts.join(', ')} with both sides in view, tell the user, then call delegate_merge on this task again to mark it merged (it checks that no markers are left). A binary clash keeps the user's file with the task's version beside it.`);
   }
-  if (result.skipped.length > 0) notes.push(`Not touched: ${result.skipped.map((entry) => `${entry.path} (${entry.reason})`).join(', ')}.`);
+  const named = (entries) => entries.map((entry) => `${entry.path} (${entry.reason})`).join(', ');
+  const toRetry = result.skipped.filter((entry) => !isPermanentSkip(entry.reason));
+  const never = result.skipped.filter((entry) => isPermanentSkip(entry.reason));
+  if (toRetry.length > 0) notes.push(`NOT applied: ${named(toRetry)}. Tell the user; once what is in the way is gone, call delegate_merge on this task again: it applies only what is left.`);
+  if (never.length > 0) notes.push(`NOT applied, and consult never applies these: ${named(never)}. Tell the user; the copy has them.`);
   notes.push(copyNote(task, copyKept));
   return notes.join(' ');
 }
 
 // What the person is told about the task's copy after a merge.
 function copyNote(task, copyKept) {
+  if (!task.worktree) return `The copy was removed earlier; the branch ${task.branch} is kept as the undo.`;
   if (copyKept) return `The copy is kept at ${task.worktree}; the branch is ${task.branch}.`;
   return `The copy was removed; the branch ${task.branch} is kept as the undo. Nothing is committed: the files are in the working tree.`;
 }
 
 // Removes the merged task's copy when `nothingLeft` (the merge left nothing behind), else keeps it.
-async function removeMergedCopyIfClean(task, context, nothingLeft) {
-  return nothingLeft ? removeMergedCopy(task, context) : { copyKept: true, removalProblem: '' };
-}
-
-async function removeMergedCopy(task, context) {
+// The caller holds the claim `token`; it is given back here either way.
+async function settleMergedCopy(task, context, nothingLeft, token) {
   try {
+    if (!nothingLeft || !task.worktree) return { copyKept: Boolean(task.worktree), removalProblem: '' };
     await (context.removeCopy ?? removeCopy)(task.project, task, { keepBranch: true });
-    updateTask(task.id, { worktree: null, copy_removed: true });
+    updateWhileClaimed(task.id, token, { worktree: null, copy_removed: true });
     return { copyKept: false, removalProblem: '' };
   } catch (error) {
     return { copyKept: true, removalProblem: ` The copy could not be removed (${error.message}).` };
+  } finally {
+    releaseClear(task.id, token);
   }
 }
 
@@ -775,33 +887,53 @@ function hasConflictMarkers(root, relativePath) {
   return CONFLICT_MARKER_PATTERN.test(bytes.toString('utf8'));
 }
 
-// delegate_merge on a conflict task: once no file the merge listed still has
-// markers, the task is merged (its clean files and resolved files are in the
-// project already), the copy goes and the branch stays as the undo.
-async function resolveConflict(task) {
-  const recorded = Array.isArray(task.merge_result?.conflicts) ? task.merge_result.conflicts : [];
+// The files the last merge left in conflict. A follow-up clears merge_result, so they have a field of
+// their own; a task merged by a version without it has them in merge_result only.
+function conflictPaths(task) {
+  if (Array.isArray(task.conflict_paths)) return task.conflict_paths;
+  return Array.isArray(task.merge_result?.conflicts) ? task.merge_result.conflicts : [];
+}
+
+// Those of them that still have conflict markers in the project.
+async function markedFiles(task) {
+  const recorded = conflictPaths(task);
+  if (recorded.length === 0) return [];
   const root = (await gitState(task.project)).root;
   if (root === null) throw new Error(`${task.project} is no longer a git repository, so consult cannot check the conflicted files.`);
   const stillMarked = [];
   for (const relativePath of recorded) {
     if (typeof relativePath === 'string' && hasConflictMarkers(root, relativePath)) stillMarked.push(relativePath);
   }
+  return stillMarked;
+}
+
+async function refuseWhileMarked(task) {
+  const stillMarked = await markedFiles(task);
   if (stillMarked.length > 0) {
     throw new Error(`Task ${task.id} still has conflict markers in ${stillMarked.join(', ')}. Resolve them with both sides in view, then call delegate_merge again.`);
   }
-  await withLockFolder(path.join(dataHome(), 'merge.lock'), async () => {
+}
+
+// delegate_merge on a conflict task: once no file the merge listed still has
+// markers, the task is merged (its clean files and resolved files are in the
+// project already), the copy goes and the branch stays as the undo.
+async function resolveConflict(task) {
+  const token = await withLockFolder(path.join(dataHome(), 'merge.lock'), async () => {
     const latest = readTask(task.id);
     if (latest === null || latest.state !== 'conflict') {
       throw new Error(`Task ${task.id} is ${latest === null ? 'gone' : latest.state}; it may have been settled while this call waited its turn.`);
     }
     refuseWhileClearing(latest);
-    updateTask(task.id, { state: 'merged', reported_at: Date.now() });
+    await refuseWhileMarked(latest);
+    const settled = claimUnchanged(latest, 'merge', { state: 'merged', reported_at: Date.now() });
+    if (settled === null) throw changedMeanwhile(task.id);
+    return settled.clearing_token;
   }, { staleMs: MERGE_LOCK_STALE_MS, patienceMs: MERGE_LOCK_PATIENCE_MS });
   const previous = task.merge_result ?? {};
   const held = Array.isArray(previous.held) ? previous.held : [];
   const skipped = Array.isArray(previous.skipped) ? previous.skipped : [];
   const nothingLeft = held.length === 0 && skipped.length === 0;
-  const { copyKept, removalProblem } = await removeMergedCopyIfClean(task, {}, nothingLeft && Boolean(task.worktree));
+  const { copyKept, removalProblem } = await settleMergedCopy(task, {}, nothingLeft, token);
   const output = {
     id: task.id, state: 'merged', applied: previous.applied ?? [], conflicts: [], skipped, held, task_copies: previous.task_copies ?? [],
     copy_removed: !copyKept, branch: task.branch
@@ -811,22 +943,62 @@ async function resolveConflict(task) {
   return output;
 }
 
+// Merges the task's files and records the outcome, while the caller holds merge.lock and the claim `token`.
+async function applyMerge(latest, context, token) {
+  await pinMergedCommit(latest.project, latest.id, latest.end_commit);
+  // A task that was merged before (a conflict, then a follow-up) goes on from what that merge applied.
+  // The files that merge skipped are tried again, each from the commit it was diffed from.
+  const base = unmergedBase(latest);
+  const carried = unappliedFiles(latest);
+  const merged = await (context.mergeCopy ?? mergeCopy)(latest.project, { start_commit: base, end_commit: latest.end_commit, carried });
+  addEarlierHeld(merged, heldFiles(latest));
+  // The skipped files of this merge replace the earlier ones.
+  const baseByPath = new Map();
+  for (const entry of carried) baseByPath.set(entry?.path, entry?.base);
+  const unmergedPaths = [];
+  for (const skipped of merged.skipped) {
+    const entry = { path: skipped.path, base: baseByPath.get(skipped.path) ?? base };
+    if (isPermanentSkip(skipped.reason)) entry.permanent = true;
+    unmergedPaths.push(entry);
+  }
+  // `merged` is final, so a task with files a later merge can still apply stays `done`.
+  let newState = hasFilesToRetry({ unmerged_paths: unmergedPaths }) ? 'done' : 'merged';
+  if (merged.conflicts.length > 0) newState = 'conflict';
+  const progress = { merged_commit: latest.end_commit, unmerged_paths: unmergedPaths, conflict_paths: merged.conflicts, held_files: merged.held };
+  const recorded = updateTaskWhen(latest.id, (current) => (
+    holdsClaim(current, token) && current.end_commit === latest.end_commit
+      ? { ...progress, state: newState, merge_result: merged, reported_at: Date.now(), clearing_at: Date.now() }
+      : null
+  ));
+  if (recorded === null) {
+    // The merge outlasted its claim and the task moved on: its new state stands, but what is in the project now must be known.
+    updateTaskWhen(latest.id, (current) => ((current.merged_commit ?? null) === (latest.merged_commit ?? null) ? progress : null));
+    throw new Error(`The files of task ${latest.id} were merged into the project (${merged.applied.length} applied, conflicts: ${merged.conflicts.join(', ') || 'none'}), but the merge took so long that another call took the task over; check delegate_status.`);
+  }
+  return { result: merged, state: newState };
+}
+
 async function mergeTool(args, context) {
   const task = requireTask(args);
   if (!sameProject(task.project, context.project)) {
     throw new Error(`Task ${task.id} belongs to the project ${task.project}. Open a Claude Code session there to merge it; consult never edits another project from this session.`);
   }
-  refuseWhileClearing(task);
+  // Another merge of this task is waited for at the lock, which then says how it ended; a clear is final.
+  if (task.clearing_for !== 'merge') refuseWhileClearing(task);
   // A second delegate_merge on a conflict is how Claude says the markers are resolved.
-  if (task.state === 'conflict') return resolveConflict(task);
-  if (!MERGE_STATES.includes(task.state)) {
+  if (task.state === 'conflict' && !hasFilesToRetry(task)) return resolveConflict(task);
+  // Else the merge goes on with the files of the last merge that are still to apply.
+  if (!isMergeable(task)) {
     throw new Error(`Task ${task.id} is ${task.state}; only a done or held task can be merged (or a conflict, once its markers are resolved).`);
   }
   if (task.location !== 'copy') {
     throw new Error('This task worked in place, so its changes are already in the project; there is nothing to merge.');
   }
-  if (task.copy_removed === true) {
-    updateTask(task.id, { state: 'merged', reported_at: Date.now() });
+  await refuseWhileMarked(task);
+  // Without its copy a task still has its commits, which is all a merge needs.
+  if (task.copy_removed === true && unappliedFiles(task).length === 0) {
+    const settled = updateTaskWhen(task.id, (current) => (isSameRun(current, task) && !isClearing(current) ? { state: 'merged', reported_at: Date.now() } : null));
+    if (settled === null) throw changedMeanwhile(task.id);
     return {
       id: task.id, state: 'merged', applied: [], conflicts: [], skipped: [], held: [], task_copies: [], copy_removed: true,
       note: typeof task.merged_commit === 'string' && task.merged_commit !== ''
@@ -837,33 +1009,31 @@ async function mergeTool(args, context) {
   if (typeof task.start_commit !== 'string' || typeof task.end_commit !== 'string') {
     throw new Error(`Task ${task.id} has no end snapshot (its copy could not be snapshotted when it ended), so consult cannot merge it. Look in ${task.worktree} by hand.`);
   }
+  refuseIncompleteCopy(task);
 
   // The merge and the new state are written under the lock: a second merge of the same
-  // task, queued on it, then finds the task merged and is refused.
-  const { result, state } = await withLockFolder(path.join(dataHome(), 'merge.lock'), async () => {
+  // task, queued on it, then finds the task merged and is refused. The task is claimed before
+  // the first file is written and until its copy is settled, so no follow-up starts in between.
+  const { result, state, token } = await withLockFolder(path.join(dataHome(), 'merge.lock'), async () => {
     const latest = readTask(task.id);
-    if (latest !== null) refuseWhileClearing(latest);
-    if (latest === null || !MERGE_STATES.includes(latest.state)) {
+    if (latest === null || !isMergeable(latest)) {
       throw new Error(`Task ${task.id} is ${latest === null ? 'gone' : latest.state}; only a done or held task can be merged (it may have been merged while this call waited its turn).`);
     }
-    // A task that was merged before (a conflict, then a follow-up) goes on from what that merge applied.
-    // The files that merge skipped are tried again, each from the commit it was diffed from.
-    const base = unmergedBase(latest);
-    const carried = Array.isArray(latest.unmerged_paths) ? latest.unmerged_paths : [];
-    const merged = await (context.mergeCopy ?? mergeCopy)(latest.project, { start_commit: base, end_commit: latest.end_commit, carried });
-    const newState = merged.conflicts.length > 0 ? 'conflict' : 'merged';
-    // The skipped files of this merge replace the earlier ones.
-    const baseByPath = new Map();
-    for (const entry of carried) baseByPath.set(entry?.path, entry?.base);
-    const unmergedPaths = [];
-    for (const skipped of merged.skipped) unmergedPaths.push({ path: skipped.path, base: baseByPath.get(skipped.path) ?? base });
-    updateTask(task.id, { state: newState, merge_result: merged, merged_commit: latest.end_commit, unmerged_paths: unmergedPaths, reported_at: Date.now() });
-    return { result: merged, state: newState };
+    refuseWhileClearing(latest);
+    await refuseWhileMarked(latest);
+    const claimed = claimUnchanged(latest, 'merge');
+    if (claimed === null) throw changedMeanwhile(task.id);
+    try {
+      return { ...await applyMerge(latest, context, claimed.clearing_token), token: claimed.clearing_token };
+    } catch (error) {
+      releaseClear(task.id, claimed.clearing_token);
+      throw error;
+    }
   }, { staleMs: MERGE_LOCK_STALE_MS, patienceMs: MERGE_LOCK_PATIENCE_MS });
 
   // The copy goes only when the merge left nothing behind; this is outside the lock.
   const nothingLeft = result.conflicts.length === 0 && result.held.length === 0 && result.skipped.length === 0;
-  const { copyKept, removalProblem } = await removeMergedCopyIfClean(task, context, nothingLeft);
+  const { copyKept, removalProblem } = await settleMergedCopy(task, context, nothingLeft, token);
   const output = { id: task.id, state, ...result, copy_removed: !copyKept, branch: task.branch };
   output.note = mergeNotes(result, task, copyKept) + removalProblem;
   return output;
@@ -883,13 +1053,13 @@ async function sendTool(args, context) {
   if (!SEND_STATES.includes(task.state)) {
     throw new Error(`Task ${task.id} is ${task.state}; a follow-up goes to a task whose run has ended (${SEND_STATES.join(', ')}).`);
   }
-  const session = task.worker === 'local' ? task.pi_session : task.worker_session;
-  if (typeof session !== 'string' || session === '') {
+  if (sessionToResume(task) === null) {
     throw new Error(`Task ${task.id} has no recorded worker session to resume (the worker stopped before it reported one). Start a new task with the brief instead.`);
   }
   if (task.location === 'copy') {
     if (task.copy_removed === true) throw new Error('the copy was removed after merging; start a new task');
     if (!task.worktree || !fs.existsSync(task.worktree)) throw new Error('The task\'s copy no longer exists; start a new task.');
+    refuseIncompleteCopy(task);
   }
   // The same refusal as at start: the follow-up would run fenced in a folder that holds consult's files.
   if (task.location !== 'copy') {
@@ -902,14 +1072,16 @@ async function sendTool(args, context) {
   let previous = null;
   const updated = updateTaskWhen(task.id, (current) => {
     if (!SEND_STATES.includes(current.state) || isClearing(current)) return null;
+    // A result or a merge that ended since the checks above may have removed the copy.
+    if (current.copy_removed === true || current.worktree !== task.worktree) return null;
     const changes = {
       followup: message, state: 'queued', supervisor_pid: null, supervisor_beat_at: null, queued_at: queuedAt, reported_at: null,
-      merge_result: null, owner_instance: context.instanceId ?? null, owner_session: context.sessionId ?? null,
+      merge_result: null, conflict_paths: conflictPaths(current), held_files: heldFiles(current), owner_instance: context.instanceId ?? null, owner_session: context.sessionId ?? null,
       queue_waiting_long: false, skipped_by: 0, relaunched: false,
       // The follow-up has no answer yet: a run that ends before the worker starts must not show the old one.
       final_path: null,
       // A clear whose mark expired must not finish on a task that is running again.
-      clearing: false, clearing_at: null, clearing_token: null
+      ...NO_CLAIM
     };
     previous = {};
     for (const key of Object.keys(changes)) previous[key] = current[key] ?? null;
@@ -962,6 +1134,16 @@ const DISCARDABLE_STATES = ['done', 'held', 'conflict', 'paused-limit'];
 // The states in which a read-only task holds an answer, not changes.
 const READ_ANSWER_STATES = ['done', 'held', 'paused-limit'];
 
+// Whether a merge has taken something from the task already (then a conflict or a follow-up).
+function wasMergedBefore(task) {
+  return typeof task.merged_commit === 'string' && task.merged_commit !== '';
+}
+
+// Whether clearing the task would delete files of it that are nowhere in the project.
+function holdsUnappliedFiles(task) {
+  return task.location === 'copy' && task.copy_removed !== true && unappliedFiles(task).length > 0;
+}
+
 // What Clear does to this task, the one rule the tab's buttons follow too:
 //   refuse            it cannot be cleared (it is running, or in a state that has nothing to clear)
 //   now               it goes at once
@@ -969,8 +1151,13 @@ const READ_ANSWER_STATES = ['done', 'held', 'paused-limit'];
 //   confirm-in-place  a task that worked in place, its work unmerged: only its record goes, with discard
 //   confirm-discard   a copy's unmerged work: only with discard, and the work is gone
 //   confirm-conflict  a conflict: only with discard; only the copy and its branch go
+//   confirm-partly-merged  a copy an earlier merge took files from: only with discard; those stay in the
+//                     project, the rest of its work is gone (in every state that can be cleared, when
+//                     files of it were not applied)
 export function clearPlan(task) {
   if (ACTIVE_STATES.includes(task.state)) return 'refuse';
+  const isClearable = CLEARABLE_STATES.includes(task.state) || DISCARDABLE_STATES.includes(task.state);
+  if (isClearable && holdsUnappliedFiles(task)) return 'confirm-partly-merged';
   if (CLEARABLE_STATES.includes(task.state)) return 'now';
   if (task.mode === 'read') {
     // A read-only answer Claude has already fetched has no work left to lose.
@@ -979,7 +1166,8 @@ export function clearPlan(task) {
   }
   if (!DISCARDABLE_STATES.includes(task.state)) return 'refuse';
   if (task.location === 'here') return 'confirm-in-place';
-  return task.state === 'conflict' ? 'confirm-conflict' : 'confirm-discard';
+  if (task.state === 'conflict') return 'confirm-conflict';
+  return wasMergedBefore(task) ? 'confirm-partly-merged' : 'confirm-discard';
 }
 
 // Why a task cannot be cleared, or null when it can.
@@ -991,7 +1179,11 @@ function clearRefusal(task, discard) {
   if (plan === 'confirm-unread') {
     return `Task ${task.id}'s answer has not been reported to Claude yet; have Claude fetch it with delegate_result, or clear it with discard to throw the answer away.`;
   }
-  return `Task ${task.id} is ${task.state} and its work has not been merged; merge it, or clear it with discard to throw its changes away.`;
+  if (holdsUnappliedFiles(task)) {
+    return `Task ${task.id} is ${task.state}, but these files of it were not applied to the project: ${unappliedFiles(task).map((entry) => entry?.path).join(', ')}. ${unappliedAdvice(task)} Or clear it with discard to throw them away.`;
+  }
+  const work = wasMergedBefore(task) ? 'its work since the last merge' : 'its work';
+  return `Task ${task.id} is ${task.state} and ${work} has not been merged; merge it, or clear it with discard to throw its changes away.`;
 }
 
 // A clearing mark counts for this long after it was made or last renewed
@@ -1005,6 +1197,32 @@ const CLEAR_MERGE_WAIT_MS = 2000;
 
 function isClearing(task, now = Date.now()) {
   return task.clearing === true && typeof task.clearing_at === 'number' && now - task.clearing_at < CLEARING_MARK_FRESH_MS;
+}
+
+// A claim on a task: the clearing mark, whoever makes it ('clear', 'merge', or 'removal' of a copy
+// that changed nothing). A merge and a removal give it back when they are done.
+function newClaim(purpose) {
+  return { clearing: true, clearing_at: Date.now(), clearing_token: randomBytes(12).toString('hex'), clearing_for: purpose };
+}
+
+const NO_CLAIM = Object.freeze({ clearing: false, clearing_at: null, clearing_token: null, clearing_for: null });
+
+// Whether the task is still as `earlier` was read: no follow-up, merge, clear or copy removal came between.
+function isSameRun(current, earlier) {
+  for (const key of ['state', 'end_commit', 'ended_at', 'worktree', 'copy_removed']) {
+    if ((current[key] ?? null) !== (earlier[key] ?? null)) return false;
+  }
+  return true;
+}
+
+// Claims the task as `earlier` was read, writing `changes` with the claim. Returns the new state,
+// or null when the task changed since or another call has claimed it.
+function claimUnchanged(earlier, purpose, changes = {}) {
+  return updateTaskWhen(earlier.id, (current) => (isSameRun(current, earlier) && !isClearing(current) ? { ...changes, ...newClaim(purpose) } : null));
+}
+
+function changedMeanwhile(id) {
+  return new Error(`Task ${id} changed while this call was at work (a follow-up, a merge or a clear); nothing was merged. Check delegate_status.`);
 }
 
 // Marks a task as being cleared, under its lock, when it may be cleared by
@@ -1027,11 +1245,11 @@ export async function claimForClear(id, project, discard, { mergeWaitMs = CLEAR_
     if (!sameProject(current.project, project)) {
       refusal = `Task ${id} belongs to ${current.project}. Open a session there to clear it.`;
     } else if (isClearing(current)) {
-      refusal = `Task ${id} is already being cleared.`;
+      refusal = `${claimHolder(current)} ${CLAIM_FREES_ITSELF}`;
     } else {
       refusal = clearRefusal(current, discard);
     }
-    return refusal === null ? { clearing: true, clearing_at: Date.now(), clearing_token: randomBytes(12).toString('hex') } : null;
+    return refusal === null ? newClaim('clear') : null;
   });
   let claimed;
   try {
@@ -1066,7 +1284,7 @@ export function keepClaim(id, token) {
 // Takes the mark back when the clearing failed and the task stays, only if it
 // is still this claim's: another clear's mark is left alone. True when removed.
 export function releaseClear(id, token) {
-  return updateWhileClaimed(id, token, { clearing: false, clearing_at: null, clearing_token: null });
+  return updateWhileClaimed(id, token, NO_CLAIM);
 }
 
 // The clear's last step: removes the task (folder and index row), only while it
@@ -1076,8 +1294,20 @@ export function finishClear(id, token, discard) {
   return removeTaskWhen(id, (current) => holdsClaim(current, token) && clearRefusal(current, discard) === null);
 }
 
+// Which call holds a claimed task.
+function claimHolder(task) {
+  if (task.clearing_for === 'merge') return `Task ${task.id} is in use by another call (a merge).`;
+  if (task.clearing_for === 'removal') return `Task ${task.id} is in use by another call (the removal of its unchanged copy).`;
+  return `Task ${task.id} is already being cleared.`;
+}
+
+// A call that was cut off leaves its claim behind (CLEARING_MARK_FRESH_MS).
+const CLAIM_FREES_ITSELF = 'Try again in a moment; if that call was cut off, the task frees itself within 10 minutes.';
+
 function refuseWhileClearing(task) {
-  if (isClearing(task)) throw new Error(`Task ${task.id} is being cleared from the Delegated tab; it can no longer be used.`);
+  if (!isClearing(task)) return;
+  if (task.clearing_for === 'merge' || task.clearing_for === 'removal') throw new Error(`${claimHolder(task)} ${CLAIM_FREES_ITSELF}`);
+  throw new Error(`Task ${task.id} is being cleared from the Delegated tab; it can no longer be used.`);
 }
 
 // Also what the Delegated tab's Cancel and Stop all do (hooks/scripts/delegate.js).

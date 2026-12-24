@@ -202,6 +202,7 @@ describe('delegated tab', () => {
       { row: task({ id: 'a00001', state: 'running', location: 'here' }), line: /^● codex\s+About page\s+running\s+here\s/ },
       { row: task({ id: 'a00002', state: 'queued', queue_model: null, started_at: null, elapsed_ms: null }), line: /^… codex\s+About page\s+queued\s+copy\s+\[ Cancel \]$/ },
       { row: task({ id: 'a00003', state: 'done' }), line: /^✓ codex\s+About page\s+done\s+copy\s/ },
+      { row: task({ id: 'a0000c', state: 'done', files_left: 2 }), line: /^! codex\s+About page\s+done · 2 left\s+copy\s/ },
       { row: task({ id: 'a00004', state: 'done', mode: 'read', location: 'here', reported_at: null }), line: /^✓ codex\s+About page\s+done · read only\s+here\s/ },
       { row: task({ id: 'a00005', state: 'merged', merged_files: 1 }), line: /^✓ codex\s+About page\s+merged · 1 file\s+copy\s/ },
       { row: task({ id: 'a00006', state: 'conflict', first_conflict: 'a.txt' }), line: /^! codex\s+About page\s+conflict · a\.txt\s+copy\s/ },
@@ -295,6 +296,20 @@ describe('delegated tab', () => {
     await w.clock.settle()
     expect(commandsRun(w)).toEqual(['show', 'clear ccc333 {"discard":true}', 'show'])
     expect(lineWith(await lines(ui, 100), /Its changes will be lost/)).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('Discard of a partly merged task says what stays and what goes', async ($, on) => {
+    const partly = task({ id: 'ppp444', title: 'Add menu', state: 'done', clear_kind: 'confirm-partly-merged' })
+    const { w, ui } = await mountWith($, on, args => (args[0] === 'show' ? shown([partly]) : { cleared: 'ppp444' }), {}, 160)
+    await ui.press({ key: 'delegated:discard:ppp444' })
+    await w.clock.settle()
+    const all = await lines(ui, 160)
+    expect(lineWith(all, /^\s*Discard "Add menu"\? What was merged stays in the project; the rest goes, with the copy and its branch consult\/ppp444\.\s+\[ Yes \]\s+\[ No \]$/)).toBeDefined()
+    expect(lineWith(all, /will be lost/)).toBeUndefined()
+    await ui.press({ key: 'delegated:confirm-yes:ppp444' })
+    await w.clock.settle()
+    expect(commandsRun(w)).toEqual(['show', 'clear ppp444 {"discard":true}', 'show'])
     await ui.unmount()
   })
 
@@ -834,6 +849,19 @@ describe('delegated tab', () => {
       expect((await ui.find({ type: 'Text', text: /^conflict · src\/auth\.ts/ }))?.props.color).toBe('warning')
       await ui.unmount()
     })
+
+    for (const columns of [44, 70]) {
+      test(`an opencode row keeps within ${columns} columns, its worker column as wide as its name`, async ($, on) => {
+        const free = task({ id: 'eee555', worker: 'opencode', title: 'Rebuild the whole checkout flow with the new payment provider' })
+        const { ui } = await mountWith($, on, () => shown([free, RUNNING]), {}, columns)
+        const all = await lines(ui, columns)
+        for (const line of all) expect(line.length, line).toBeLessThanOrEqual(columns)
+        expect(lineWith(all, /^● opencode /)).toMatch(/\[ Cancel \]$/)
+        // The other rows' titles start in the same column.
+        expect(lineWith(all, /^● codex /)?.indexOf('About page')).toBe(lineWith(all, /^● opencode /)?.indexOf('Rebuild'))
+        await ui.unmount()
+      })
+    }
 
     test('a narrow pane has no hint line and short on-close words', async ($, on) => {
       const { ui } = await mountWith($, on, () => SKETCH, {}, 44)
@@ -1464,8 +1492,8 @@ describe('delegated tab', () => {
       await ui.unmount()
     })
 
-    test('keep_backup goes only on a save after one of this session that wrote the global file', async ($, on) => {
-      const { w, ui } = await mountWith($, on, args => (args[0] === 'show' ? SKETCH : { settings: SETTINGS, global_written: true }))
+    test('keep_backup goes only on a save after one of this session that made the .bak', async ($, on) => {
+      const { w, ui } = await mountWith($, on, args => (args[0] === 'show' ? SKETCH : { settings: SETTINGS, global_written: true, backup_made: true }))
       await ui.press({ key: 'delegated:fold' })
       await ui.select({ key: 'delegated:set:on_close', value: 'keep' })
       await ui.press({ key: 'delegated:save' })
@@ -1508,6 +1536,30 @@ describe('delegated tab', () => {
       expect((await ui.find({ type: 'Text', text: /must be a whole number of minutes from 10 to 1440/ }))?.props.color).toBe('error')
       expect((await ui.find({ key: 'delegated:set:time_limit' }))?.props.value).toBe('5')
       expect(commandsRun(w)).toEqual(['show', 'save {"time_limit_min":5}'])
+      await ui.unmount()
+    })
+
+    test('a setting changed while a save runs is kept for the next Save', async ($, on) => {
+      let release: (value: unknown) => void = () => {}
+      const { w, ui } = await mountWith($, on, args => (args[0] === 'show' ? SKETCH : new Promise(resolve => { release = resolve })))
+      await ui.press({ key: 'delegated:fold' })
+      await ui.select({ key: 'delegated:set:on_close', value: 'keep' })
+      await ui.input({ key: 'delegated:set:time_limit', text: '2h', kind: 'change' })
+      const first = ui.press({ key: 'delegated:save' })
+      await w.clock.settle()
+      await ui.select({ key: 'delegated:set:workers_edit', value: 'copy' })
+      await ui.input({ key: 'delegated:set:time_limit', text: '4h', kind: 'change' })
+      release({ settings: SETTINGS, global_written: true, backup_made: true })
+      await first
+      await w.clock.settle()
+      expect((await ui.find({ key: 'delegated:set:workers_edit' }))?.props.value).toBe('copy')
+      expect((await ui.find({ key: 'delegated:set:time_limit' }))?.props.value).toBe('4h')
+      const second = ui.press({ key: 'delegated:save' })
+      await w.clock.settle()
+      release({ settings: SETTINGS, global_written: true, backup_made: false })
+      await second
+      const saves = commandsRun(w).filter(command => command.startsWith('save '))
+      expect(saves[1]).toBe('save {"workers_edit":"copy","time_limit_min":240,"keep_backup":true}')
       await ui.unmount()
     })
 
@@ -1636,7 +1688,7 @@ describe('delegated tab', () => {
       })
 
       const AGY_LIFT =
-        "Anywhere: agy may change files in every folder your agy settings trust (today: your home folder), without asking. Changes outside the project don't go through the copy and can't be undone."
+        "Anywhere: agy may change files in every folder your agy settings trust, without asking. Changes outside the project don't go through the copy and can't be undone."
       const LOCAL_LIFT =
         "Anywhere: the local model may change or delete any file you can and run any command, without asking. Changes outside the project don't go through the copy and can't be undone."
 

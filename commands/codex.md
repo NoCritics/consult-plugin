@@ -31,7 +31,7 @@ Codex (<model>, <reasoning_effort> effort, <latency_ms>ms):
 
 ## File handling (always on)
 
-Codex (the subprocess) has no access to your filesystem. Inline any file the user references into the prompt before calling the tool.
+Codex (the subprocess) sees only the prompt and images you send: it runs in a read-only sandbox by default, so it can read files but not write them, and you should not rely on it reading any. Inline any file the user references into the prompt before calling the tool.
 
 - **Detect:** explicit paths (with ranges like `src/api.py:50-80`), "this file" (the most recent file you `Read`; ask if ambiguous), directory mentions (Glob; confirm if > 5 files). Pasted code passes through as is.
 - **Inline** each file as `` `path` `` followed by a fenced block. For files of 20+ lines, prefix each line with its source line number, right-aligned, then ` | ` (a `:50-80` range starts at 50). Files first, the question last.
@@ -40,6 +40,6 @@ Codex (the subprocess) has no access to your filesystem. Inline any file the use
 
 ## Notes
 
-- Codex runs in a read-only sandbox by default - it cannot touch the filesystem (which is why inlining files is mandatory). The `codex_sandbox` setting can grant `workspace-write` or `danger-full-access`.
+- Codex runs in a read-only sandbox by default: it can read files but not write them. Still put what it needs into the prompt. The `codex_sandbox` setting can grant `workspace-write` or `danger-full-access`.
 - Long prompts are fine; they're piped via stdin.
 - Do NOT pass a `model` argument unless the user explicitly named one.

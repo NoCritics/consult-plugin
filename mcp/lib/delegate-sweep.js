@@ -25,10 +25,10 @@ const NEVER_LAUNCHED_MS = 2 * 60 * 1000;
 // A copy task still without its copy this long was abandoned while it was being set up.
 const COPY_SETUP_PATIENCE_MS = 10 * 60 * 1000;
 // A recorded worker pid is the task's worker only if that process was created
-// close to the run's start (the shell is created just before `started_at`).
+// close to that worker's start (the shell is created just before `worker_started_at`).
 const WORKER_STARTED_BEFORE_MS = 30000;
 const WORKER_STARTED_AFTER_MS = 60000;
-// What descends from such a worker was created after it, so the walk starts close to the run's start.
+// What descends from such a worker was created after it, so the walk starts close to the worker's start.
 const DESCENDANT_STARTED_BEFORE_MS = 5000;
 const BEAT_INTERVAL_MS = 10000;
 const SWEEP_INTERVAL_MS = 60000;
@@ -121,10 +121,15 @@ export function elapsedSeconds(text) {
   return ((days * 24 + hours) * 60 + Number(match[3])) * 60 + Number(match[4]);
 }
 
+// When the recorded worker was spawned. A task from before worker_started_at has only the run's start.
+function workerStartedAt(task) {
+  return task.worker_started_at ?? task.started_at;
+}
+
 // Kills what a dead supervisor left running: the worker (the shell, and the real
-// worker found under it) and everything that descends from them since the run
-// started, each by pid from a list worked out here. On Windows a recorded pid is
-// trusted only when that process was created around the run's start, so a pid
+// worker found under it) and everything that descends from them since it was
+// spawned, each by pid from a list worked out here. On Windows a recorded pid is
+// trusted only when that process was created around the worker's start, so a pid
 // reused by an unrelated process is left alone; on POSIX the worker leads its
 // own process group.
 async function killOrphanedWorker(task, now) {
@@ -132,7 +137,7 @@ async function killOrphanedWorker(task, now) {
   if (process.platform !== 'win32') {
     if (typeof task.worker_pid !== 'number') return;
     const processAgeSeconds = elapsedSeconds(await capture('ps', ['-p', String(task.worker_pid), '-o', 'etime=']));
-    const runAgeSeconds = (now - task.started_at) / 1000;
+    const runAgeSeconds = (now - workerStartedAt(task)) / 1000;
     if (processAgeSeconds === null || processAgeSeconds < runAgeSeconds - WORKER_STARTED_BEFORE_MS / 1000) return;
     try { process.kill(-task.worker_pid, 'SIGKILL'); } catch (_) { /* no group left */ }
     return;
@@ -148,9 +153,9 @@ async function killOrphanedWorker(task, now) {
 }
 
 async function killRecordedTree(task, recordedRoots) {
-  const roots = parsePids(await powershell(rootsScript(recordedRoots, task.started_at)) ?? '');
+  const roots = parsePids(await powershell(rootsScript(recordedRoots, workerStartedAt(task))) ?? '');
   if (roots.length === 0) return;
-  const descendants = parsePids(await powershell(descendantScript(roots, task.started_at - DESCENDANT_STARTED_BEFORE_MS, false)) ?? '');
+  const descendants = parsePids(await powershell(descendantScript(roots, workerStartedAt(task) - DESCENDANT_STARTED_BEFORE_MS, false)) ?? '');
   const toKill = [...roots];
   for (const pid of descendants) {
     if (!toKill.includes(pid)) toKill.push(pid);

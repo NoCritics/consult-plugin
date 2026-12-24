@@ -2,6 +2,74 @@
 
 All notable changes to this plugin are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [0.19.0] - 2026-12-24
+
+Checked against Codex 0.179 and 0.180, agy 1.6.3, opencode 2.6.6, pi 1.11.0 and Claude Code 2.1.357, followed by a review of the whole plugin.
+
+### Security
+
+- **Codex can't approve its own way out of the sandbox.** From 0.180, Codex reviews approvals automatically in write sessions, and that review can let a command run outside the sandbox. Every Codex call consult makes now sets `approval_policy=never`.
+- **A resumed Codex chat is given its sandbox again** (read-only unless `codex_sandbox` says otherwise), so `config.toml` can't widen it.
+- **opencode's child processes no longer run a `node` planted in the work folder** (Windows).
+- **More is scrubbed from what consult shows:** the home folder in any spelling (JSON-escaped, `file:///`), a quoted `api_key`, the `codex_login_status` text, and task summaries and warnings. The OpenRouter key is redacted from a task's logs, final answer and summary.
+- **On Linux the folder fence minds letter case:** `/home/u/PROJ` is not `/home/u/proj`.
+
+### Added
+
+- `ask_agy`, chats and `delegate` take agy's effort `none`.
+- `codex_login_start` returns the one-time code as `user_code`.
+- `delegate_merge` can be called again when some files could not be applied; it applies only what is left.
+- A council reply lists an answer that was cut off under `warnings`.
+
+### Fixed
+
+Task copies and merging:
+
+- **A copy that is in use is left whole.** Removing one could stop halfway, and a later merge then deleted the missing files from the project. The copy is now moved aside in one step first, and a copy that already lost its `.git` file is neither worked in nor merged.
+- **git no longer forgets your own worktrees.** consult ran `git worktree prune`, which also drops worktrees on an unplugged or network drive. It now removes only its own records.
+- **A merge that could not apply every file says so.** The task stays `done` with the number of files left, in `delegate_status` and the Delegated tab, and can be merged again, also when 0.18.2 left it as `merged`. Discard says what stays in the project and what goes. A moved file's old copy is deleted only once the new one is written.
+- **A folder that a task replaced with a file now merges.**
+- Clear names the call that holds a task, such as a merge that is still running.
+- **Skipped files, held files and open conflicts are remembered** across a follow-up, and a follow-up can't start while a merge or a removal is using the copy.
+- **Unmerged work of new tasks is safe from `git gc`**, through refs under `refs/consult/<id>/` that Clear removes. A plain `git push` doesn't send them; `git push --mirror` does.
+
+Background tasks:
+
+- **Claude is told when an opencode task ends**, and the band shows a running one with Cancel. The watcher had left opencode out.
+- **A half-loaded opencode model list is asked for again** (3 times at most) and never cached. A busy PC could make a free model look paid.
+- **One wrong refusal in the sandbox self-test no longer counts for an hour:** it is run once more. A self-test that shows something got out fails at once.
+- A worker left over after opencode switched models is now stopped by the clean-up.
+- A task stays with its session after `/mcp` reconnects the server.
+
+Asking models:
+
+- **A local model that takes more than 5 minutes to load no longer fails the call;** only `timeout_s` limits it.
+- **A local answer that was cut off says so,** whether the runner hit its token limit or closed the connection early. An answer that only mentions `<think>` is no longer cut there.
+- **A CLI that fails gives its own reason** (an expired login, a refused model) instead of only an exit code.
+- A timeout or Cancel now always ends the call on Windows, also when a process the CLI started still holds its output.
+- Characters such as Cyrillic letters are no longer broken when they fall between two chunks of output.
+- A council judge that lists the answers worst first is read by its numbers.
+- `codex_login_start` works on Windows and gives a clean URL.
+- With no model list to check against, a local nickname is sent as the saved model, or gives a clear error.
+
+Settings and the pane:
+
+- A start command with a quoted program, such as `"C:\...\server.exe" --config c.yaml`, keeps its arguments.
+- A first `local_setup` by address keeps the key variable it found.
+- An image timeout names the setting that controls it.
+- The pane reads the project's settings from the project folder, also after Claude changes directory.
+- `/consult` opens at once instead of waiting for the local runner.
+- The Delegated tab keeps changes you make while it saves, shows opencode's limits, and fits its rows.
+- The Local and Delegated tabs share one backup of `consult.local.md`, so the second no longer overwrites the first.
+- `ask_local` on another runner leaves the health mark of the one in use alone.
+- The council's progress bar allows for a judge being asked again.
+
+### Changed
+
+- GPT-OSS is no longer named among agy's models (agy dropped it), and the Codex examples name `gpt-6.3-astra` and `gpt-6.1-sol`.
+- The docs say what each model can read and write: Codex reads files in its read-only sandbox, and agy can write in folders trusted in agy.
+- `npm test` runs its parts side by side, and `node run-tests.js <part>` runs one.
+
 ## [0.18.2] - 2026-12-06
 
 ### Fixed

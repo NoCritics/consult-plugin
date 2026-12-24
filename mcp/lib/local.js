@@ -19,6 +19,8 @@
 // settings only. It names a network destination, and letting the model choose
 // it would turn a prompt injection into a data-exfiltration primitive.
 
+import http from 'node:http';
+import https from 'node:https';
 import { requireString, scrubPii, callSignal, timeoutRetryHint, incompleteError } from './util.js';
 import { loadImages, prepareImagesForLocal, DEFAULT_MAX_EDGE } from './image.js';
 import { recordSpeed } from './local-speeds.js';
@@ -38,14 +40,18 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 //   message.reasoning          Ollama's OAI shim
 //   message.reasoning_content  DeepSeek-style, vLLM
 //   <think>...</think> inline  LM Studio / llama.cpp, which don't split it out
-const THINK_BLOCK_RE = /<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi;
+// Only a block that opens the content is reasoning: further in, the tag is
+// something the answer says.
+const THINK_BLOCK_RE = /^\s*<(think|thinking|reasoning)>[\s\S]*?<\/\1>/i;
 // An unclosed opener means generation was cut mid-reasoning (hit max_tokens).
 // Everything after it is chain-of-thought with no answer -- drop the remainder.
-const UNCLOSED_THINK_RE = /<(think|thinking|reasoning)>[\s\S]*$/i;
+const UNCLOSED_THINK_RE = /^\s*<(think|thinking|reasoning)>[\s\S]*$/i;
 
 export function stripReasoning(text) {
   if (typeof text !== 'string') return '';
-  return text.replace(THINK_BLOCK_RE, '').replace(UNCLOSED_THINK_RE, '').trim();
+  let rest = text;
+  while (THINK_BLOCK_RE.test(rest)) rest = rest.replace(THINK_BLOCK_RE, '');
+  return rest.replace(UNCLOSED_THINK_RE, '').trim();
 }
 
 // Pull the answer out of a choices[0].message, separating it from reasoning.
@@ -57,16 +63,15 @@ export function extractMessage(message) {
   }
   const raw = typeof message.content === 'string' ? message.content : '';
   const separate = message.reasoning ?? message.reasoning_content ?? null;
-  const response = stripReasoning(raw);
-  return {
-    response,
-    reasoning: typeof separate === 'string' && separate.trim() ? separate : null
-  };
+  const reasoning = typeof separate === 'string' && separate.trim() ? separate : null;
+  // Stripped even when reasoning came in its own field: llama-swap sends its
+  // loading messages there, also for a model that writes <think> inline.
+  return { response: stripReasoning(raw), reasoning };
 }
 
 // `none` is the meaningful one on Ollama today; the rest pass through for
 // runners that implement the full OpenAI tiering. Kept separate from util.js's
-// validateReasoningEffort, which is Codex's low|medium|high and has no `none`.
+// validateReasoningEffort, which is Codex's list: it has no `none`.
 export const LOCAL_REASONING_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high']);
 
 export function validateLocalReasoningEffort(effort) {
@@ -223,6 +228,75 @@ export async function readCapped(response, cap = MAX_RESPONSE_BYTES) {
   return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8');
 }
 
+// Redirects a request without a key follows, as many as fetch would.
+const MAX_REDIRECTS = 20;
+
+// The chat POST, over node:http rather than fetch: fetch gives up after 300 s
+// without response headers, and a runner loading a large model can take longer
+// than that. The caller's `signal` is the only time limit. Resolves with a
+// fetch Response, so the rest of the client reads it the usual way.
+function postJson(address, { headers, body, signal, refuseRedirect }, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(address);
+    const payload = body === null ? null : Buffer.from(body, 'utf8');
+    const request = (url.protocol === 'https:' ? https : http).request(url, {
+      method: payload === null ? 'GET' : 'POST',
+      headers: payload === null ? headers : { ...headers, 'Content-Length': payload.length },
+      // A connection of its own: the shared agent keeps sockets and their timers.
+      agent: false,
+      signal
+    }, (incoming) => {
+      const status = incoming.statusCode;
+      const location = incoming.headers.location;
+      // Nothing may throw out of this callback: it would take the server down.
+      try {
+        if ([301, 302, 303, 307, 308].includes(status) && location) {
+          incoming.destroy();
+          if (refuseRedirect) return reject(new Error('unexpected redirect'));
+          if (redirects >= MAX_REDIRECTS) return reject(new Error('too many redirects'));
+          // 307 and 308 repeat the POST; the others turn it into a GET, as fetch does.
+          const next = status === 307 || status === 308 ? body : null;
+          return resolve(postJson(new URL(location, url), { headers, body: next, signal, refuseRedirect }, redirects + 1));
+        }
+        const empty = [204, 205, 304].includes(status);
+        if (empty) incoming.resume();
+        resolve(new Response(empty ? null : bodyStream(incoming), {
+          status,
+          headers: { 'content-type': incoming.headers['content-type'] ?? '' }
+        }));
+      } catch (error) {
+        incoming.destroy();
+        reject(error);
+      }
+    });
+    request.on('error', reject);
+    request.end(payload ?? undefined);
+  });
+}
+
+// A node:http response as a web stream. A connection that closes before the
+// body ended is an error, never a quiet end of the answer.
+function bodyStream(incoming) {
+  let open = true;
+  const finish = (act) => {
+    if (!open) return;
+    open = false;
+    act();
+  };
+  return new ReadableStream({
+    start(controller) {
+      incoming.on('data', (chunk) => { if (open) controller.enqueue(chunk); });
+      incoming.on('end', () => finish(() => controller.close()));
+      incoming.on('error', (error) => finish(() => controller.error(error)));
+      incoming.on('close', () => finish(() => controller.error(new Error('the connection closed before the answer ended'))));
+    },
+    cancel() {
+      open = false;
+      incoming.destroy();
+    }
+  });
+}
+
 // How often a progress line may go out while tokens arrive.
 const PROGRESS_EVERY_MS = 2000;
 
@@ -253,16 +327,16 @@ async function postStream({ url, body, api_key, timeout_ms, base_url, describe, 
   progress('waiting', 0);
   let response;
   try {
-    response = await fetch(url, {
-      method: 'POST',
+    response = await postJson(url, {
       headers: { 'Content-Type': 'application/json', ...authHeaders(api_key) },
       body: JSON.stringify(body),
       // A key never follows a redirect: it could leave this machine with it.
-      redirect: api_key ? 'error' : 'follow',
+      refuseRedirect: Boolean(api_key),
       signal
     });
   } catch (err) {
-    const d = describeFetchError(err, base_url, describe);
+    // node:http reports an abort its own way; the signal says what ended it.
+    const d = describeFetchError(signal.aborted ? signal.reason : err, base_url, describe);
     if (d.kind === 'timeout') throw timedOutError(timeout_ms);
     throw new Error(scrubPii(d.message));
   }
@@ -302,6 +376,7 @@ async function postStream({ url, body, api_key, timeout_ms, base_url, describe, 
   let firstTokenAt = null;
   let lastTokenAt = null;
   let lastProgress = 0;
+  let sawDone = false;
   let stalled = false;
   let stallTimer = null;
   const armStall = () => {
@@ -318,7 +393,8 @@ async function postStream({ url, body, api_key, timeout_ms, base_url, describe, 
       let chunk;
       try {
         chunk = await reader.read();
-      } catch (err) {
+      } catch (readError) {
+        const err = signal.aborted ? signal.reason : readError;
         if (stalled) {
           throw incompleteError({
             provider: 'local', timeout_ms, setting: 'local_timeout_ms', partial: stripReasoning(content),
@@ -342,18 +418,21 @@ async function postStream({ url, body, api_key, timeout_ms, base_url, describe, 
         }
         throw new Error(scrubPii(`Connection to ${base_url} dropped while the model was answering: ${err?.message ?? err}`));
       }
-      if (chunk.done) break;
-      total += chunk.value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error(`Local runner response exceeded ${MAX_RESPONSE_BYTES} bytes and was aborted. The model may be stuck in a repetition loop.`);
+      if (!chunk.done) {
+        total += chunk.value.byteLength;
+        if (total > MAX_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new Error(`Local runner response exceeded ${MAX_RESPONSE_BYTES} bytes and was aborted. The model may be stuck in a repetition loop.`);
+        }
       }
-      pending += decoder.decode(chunk.value, { stream: true });
+      // A last line with no newline after it still counts.
+      pending += chunk.done ? decoder.decode() + '\n' : decoder.decode(chunk.value, { stream: true });
       const lines = pending.split(/\r?\n/);
       pending = lines.pop();
       for (const line of lines) {
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
+        if (data === '[DONE]') sawDone = true;
         if (data === '' || data === '[DONE]') continue;
         let event;
         try { event = JSON.parse(data); } catch (_) { continue; }
@@ -381,10 +460,18 @@ async function postStream({ url, body, api_key, timeout_ms, base_url, describe, 
           progress('answering', deltas);
         }
       }
+      if (chunk.done) break;
     }
   } finally {
     if (stallTimer) clearTimeout(stallTimer);
     try { reader.releaseLock(); } catch (_) {}
+  }
+  // Neither sign of an end: the connection closed on a half-written answer.
+  if (!finish_reason && !sawDone) {
+    throw incompleteError({
+      provider: 'local', timeout_ms, setting: 'local_timeout_ms', partial: stripReasoning(content),
+      reason: 'closed the stream without saying the answer was finished'
+    });
   }
   return { model, content: stripReasoning(content), reasoning, finish_reason, usage, deltas, firstTokenAt, lastTokenAt };
 }
@@ -493,6 +580,7 @@ export async function askLocal({
     ...(runner_label ? { runner: runner_label } : {}),
     base_url,
     finish_reason: finish_reason ?? null,
+    ...(finish_reason === 'length' ? { warning: 'This answer was cut off at the token limit (finish_reason=length): it is not complete.' } : {}),
     decode_tps,
     tokens: {
       prompt: usage?.prompt_tokens ?? null,

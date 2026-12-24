@@ -30,6 +30,8 @@ export type CallRecord = {
   // The background task Claude Code moved the call to at 120 s; its result
   // comes later as a task notification. null while it runs in the turn.
   taskId: string | null
+  // ask_local asked another runner than the one in use
+  otherRunner?: true
 }
 
 export type ServiceName = 'codex' | 'agy' | 'local'
@@ -90,15 +92,13 @@ export type LocalSetupView = {
   changeSeq: number
   // a save is running: Save does nothing until it ends
   saving: boolean
-  // a save this session already made consult.local.md.bak: later saves keep it
-  backedUp: boolean
   savedMessage: string | null
 }
 
 // The Delegated tab: what hooks/scripts/delegate.js last showed, and the
 // person's edits on top of it. The script's answers are the delegate tools'.
 // What Clear does to a task (the server's clearPlan): refused, at once, or only after the person confirms.
-export type DelegateClearKind = 'refuse' | 'now' | 'confirm-unread' | 'confirm-in-place' | 'confirm-discard' | 'confirm-conflict'
+export type DelegateClearKind = 'refuse' | 'now' | 'confirm-unread' | 'confirm-in-place' | 'confirm-discard' | 'confirm-conflict' | 'confirm-partly-merged'
 
 // One index row, plus what `show` adds for the tab.
 export type DelegateTaskRow = {
@@ -133,6 +133,8 @@ export type DelegateTaskRow = {
   report_path: string | null
   // files a merge applied; the first file a merge left in conflict
   merged_files: number | null
+  // files of the task that a later merge can still apply; a tab state kept from before 0.19.0 has none
+  files_left?: number
   first_conflict: string | null
   // files a read-only task changed that its own write or edit steps named; files that changed meanwhile and no such step named
   read_only_edits: string[] | null
@@ -188,7 +190,7 @@ export type DelegateEdits = {
 // A Yes/No question bound to what it was asked about: a task's run (its state and when it ended), or the set
 // of active tasks. A read that finds any of them changed closes it.
 export type DelegateConfirm =
-  | { kind: 'discard' | 'conflict' | 'clear' | 'unread'; id: string; state: string; endedAt: number | null }
+  | { kind: 'discard' | 'conflict' | 'partly' | 'clear' | 'unread'; id: string; state: string; endedAt: number | null }
   // Stop all: closed when the number of active tasks, or which of this project's they are, changes
   | { kind: 'stop-all'; count: number; ids: string[] }
 
@@ -206,8 +208,6 @@ export type DelegatedView = {
   isFoldOpen: boolean
   edits: DelegateEdits
   saving: boolean
-  // a save of this session wrote the global file: later saves keep its .bak
-  globalWritten: boolean
   savedMessage: string | null
   // the number of the latest show: an older answer is dropped
   seq: number
@@ -232,6 +232,6 @@ export type DelegateWatch = { owned: string[]; elsewhere: DelegateElsewhere[]; e
 
 declare module 'claude-code' {
   interface PluginState {
-    consult: { calls: CallRecord[]; finished: string[]; tick: number; turn: number | null; health: Health; pane: PaneView; local: LocalSetupView; delegate: DelegateWatch; delegated: DelegatedView }
+    consult: { calls: CallRecord[]; finished: string[]; tick: number; turn: number | null; health: Health; pane: PaneView; local: LocalSetupView; delegate: DelegateWatch; delegated: DelegatedView; backupMade: boolean }
   }
 }

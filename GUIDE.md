@@ -40,7 +40,7 @@ Ask in plain words, or use a slash command.
 |---|---|
 | Get a second opinion | "Get a second opinion on this approach" |
 | Ask one model | "Ask codex why …", or `/consult:codex`, `/consult:agy`, `/consult:local`, `/consult:gemini` |
-| Include files | "Ask codex about src/utils.py". Claude puts the file in the prompt, since the other model can't read your disk. |
+| Include files | "Ask codex about src/utils.py". Claude puts the file in the prompt, so the other model doesn't have to read your disk (it may not be able to). |
 | Show an image | "Ask codex what's wrong with C:\shots\err.png" |
 | Chat | "Start a chat with codex about …", then keep replying, or `/consult:chat` |
 | Run a council | "Run the council on this", or `/consult:council` |

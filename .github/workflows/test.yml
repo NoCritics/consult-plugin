@@ -61,7 +61,7 @@ jobs:
           node-version: 22
       # Pinned so an engine update can't turn the run red on its own; raise it deliberately.
       - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code@2.1.314
+        run: npm install -g @anthropic-ai/claude-code@2.1.357
       - name: claude plugin validate
         run: claude plugin validate .
       - name: claude plugin test

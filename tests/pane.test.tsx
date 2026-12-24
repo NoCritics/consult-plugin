@@ -102,6 +102,20 @@ describe('pane', () => {
     await ui.unmount()
   })
 
+  test('a cut answer says which cut it was: 32 KB in the pane, or saved to a file by consult', async ($, on) => {
+    const long = { ...earlier(1), answer: 'x'.repeat(32768), answerTruncated: true }
+    const saved = { ...earlier(2), answer: 'The start of a long answer.', answerTruncated: true }
+    world(on, { store: { history: [long, saved] } })
+    const ui = await $.ui.mount(PANE)
+    await ui.press({ key: 'entry:old-1' })
+    expect(await ui.find({ text: /answer cut at 32 KB/ })).toBeDefined()
+    expect(await ui.find({ text: /consult-answers/ })).toBeUndefined()
+    await ui.press({ key: 'entry:old-2' })
+    expect(await ui.find({ text: /answer cut at 8,000 characters; the full text is in ~\/\.claude\/consult-answers\// })).toBeDefined()
+    expect(await ui.find({ text: /32 KB/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
   test('history from before prompt times: same session and same prompt share a box', async ($, on) => {
     const codex = { ...earlier(1), prompt: 'Write a short essay on climate change', sessionId: 'session-0' }
     const agy = { ...earlier(2), prompt: 'Write a short essay on climate change', sessionId: 'session-0', provider: 'agy' }
@@ -277,6 +291,15 @@ const BAND = {
 } as const
 
 describe('pane tabs', () => {
+  test('/consult opens on Local models without waiting for the runner to be probed', async ($, on) => {
+    const w = world(on, { store: { 'pane-tab': 'local' }, setlocal: () => 'hang' })
+    const ran = $.command.run({ command: 'consult', ...COMMAND } as never)
+    await w.clock.settle()
+    expect(w.seen.opened).toEqual(['consult'])
+    await w.clock.advance(20000)
+    await ran
+  })
+
   test('switching to Local models and back keeps the open answer and the shown counts', async ($, on) => {
     const w = world(on)
     answerConsult(on, w.clock, fixtures.CODEX_ANSWER, { afterMs: 1000 })

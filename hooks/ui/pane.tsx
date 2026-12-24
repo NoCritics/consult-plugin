@@ -6,7 +6,7 @@ import { fileName, fileUrl, isImagePath, isSafePath, platformOf } from '../mod/f
 import type { Platform } from '../mod/files'
 import { formatDuration } from '../mod/format'
 import { serviceMark } from '../mod/health'
-import { readHistory } from '../mod/history'
+import { ANSWER_CAP, readHistory } from '../mod/history'
 import { openDelegated } from '../mod/delegated'
 import { runOn } from '../mod/open'
 import { LOCAL_RUNNERS, openLocal, refreshLocal } from '../mod/local-setup'
@@ -63,8 +63,8 @@ type PaneEntry = {
 async function selectTab($: EngineInterface, tab: PaneTab): Promise<void> {
   await update($, paneAtom, view => ({ ...view, tab }))
   await $.store.set(TAB_STORE_KEY, tab)
-  if (tab === 'local') await openLocal($)
-  // Not awaited: the tab shows "checking…" while the script runs.
+  // Not awaited: the tab shows "checking…" while its script runs.
+  if (tab === 'local') void openLocal($).catch(() => undefined)
   if (tab === 'delegated') void openDelegated($).catch(() => undefined)
 }
 
@@ -305,7 +305,14 @@ export function registerPane(on: On): void {
                 </Box>
               ))}
               {entry.answer !== '' && entry.images.length === 0 && <Markdown text={entry.answer} />}
-              {entry.answerTruncated && <Text dimColor>(answer cut at 32 KB)</Text>}
+              {entry.answerTruncated && (
+                <Text dimColor>
+                  {entry.answer.length >= ANSWER_CAP
+                    ? '(answer cut at 32 KB)'
+                    : // Under the pane's own cap: consult saved the long answer to a file and sent its start.
+                      '(answer cut at 8,000 characters; the full text is in ~/.claude/consult-answers/)'}
+                </Text>
+              )}
               <Box flexDirection="row">
                 {entry.answer !== '' && (
                   <Button

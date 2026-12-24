@@ -26,7 +26,6 @@ import { launchSupervisor, runSupervisor } from './lib/delegate-supervisor.js';
 import * as supervisorModule from './lib/delegate-supervisor.js';
 import * as storeNamespace from './lib/delegate-store.js';
 import * as gitNamespace from './lib/delegate-git.js';
-import * as workersNamespace from './lib/delegate-workers.js';
 import { swapFacts } from './lib/local-runners.js';
 import { runnerCapacity, ceilingFor, admit, withLocalLock, guardOneShot, admitLocalTask } from './lib/delegate-local.js';
 import { recordLimit, recordLimitHit, lastLimits, limitPolicy } from './lib/delegate-limits.js';
@@ -55,7 +54,20 @@ function throws(label, fn) {
   if (!threw) failed++;
 }
 
+// The sections come in parts that share nothing, so run-tests.js can run them at the same time, each in its
+// own process: `node delegate-test.js git door` runs two parts, no argument runs them all.
+const PARTS = ['basics', 'git', 'supervisor-runs', 'supervisor-cases', 'supervisor-workers', 'supervisor-queue', 'tools', 'sweep', 'door'];
+const chosenParts = process.argv.slice(2);
+if (chosenParts.includes('--list')) { console.log(PARTS.join('\n')); process.exit(0); }
+for (const name of chosenParts) if (!PARTS.includes(name)) { console.error(`No part named ${name}. Parts: ${PARTS.join(', ')}`); process.exit(2); }
+function inPart(...names) {
+  for (const name of names) if (!PARTS.includes(name)) throw new Error(`${name} is not in PARTS`);
+  return chosenParts.length === 0 || names.some((name) => chosenParts.includes(name));
+}
+
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'consult-delegate-test-'));
+// In the command line of every process this run starts from its scratch folder.
+const runTag = path.basename(scratch);
 const originalEnv = {
   CONSULT_DELEGATE_HOME: process.env.CONSULT_DELEGATE_HOME,
   CONSULT_PROJECTS_FILE: process.env.CONSULT_PROJECTS_FILE,
@@ -77,6 +89,14 @@ if (!process.env.CONSULT_SANDBOX_CHECK_FILE) process.env.CONSULT_SANDBOX_CHECK_F
 process.env.CODEX_HOME = path.join(scratch, 'default codex home');
 fs.mkdirSync(process.env.CODEX_HOME, { recursive: true });
 
+// A process whose working folder is `folder`. release() ends it and waits until the folder is free.
+async function holdFolder(folder) {
+  const holder = spawn(process.execPath, ['-e', "console.log('in'); setTimeout(() => {}, 120000)"], { cwd: folder, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+  const exited = new Promise((resolve) => holder.on('exit', resolve));
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  return { release: async () => { holder.kill(); await exited; } };
+}
+
 function sampleSpec(overrides = {}) {
   return {
     worker: 'codex', title: 'Add retries', project: path.join(scratch, 'project'),
@@ -87,12 +107,14 @@ function sampleSpec(overrides = {}) {
 
 try {
   // ---- data folder ----
-  eq('dataHome: the env override wins', dataHome({ CONSULT_DELEGATE_HOME: 'X:\\somewhere' }), 'X:\\somewhere');
-  eq('dataHome: default is under ~/.claude', dataHome({}), path.join(os.homedir(), '.claude', 'consult-delegate'));
-  eq('dataHome: reads the process env by default', dataHome(), path.join(scratch, 'data'));
+  if (inPart('basics')) {
+    eq('dataHome: the env override wins', dataHome({ CONSULT_DELEGATE_HOME: 'X:\\somewhere' }), 'X:\\somewhere');
+    eq('dataHome: default is under ~/.claude', dataHome({}), path.join(os.homedir(), '.claude', 'consult-delegate'));
+    eq('dataHome: reads the process env by default', dataHome(), path.join(scratch, 'data'));
+  }
 
   // ---- consult's own files (F1, Ruling 15) ----
-  {
+  if (inPart('basics')) {
     const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const protectedPaths = typeof storeNamespace.consultProtectedPaths === 'function' ? storeNamespace.consultProtectedPaths() : null;
     eq('consultProtectedPaths: the data home, the projects file, the sandbox-check file and the plugin root',
@@ -117,7 +139,7 @@ try {
   }
 
   // ---- sleepUnlessAborted ----
-  {
+  if (inPart('basics')) {
     const controller = new AbortController();
     for (let call = 0; call < 20; call++) await sleepUnlessAborted(1, controller.signal);
     eq('sleepUnlessAborted: a sleep that ran out leaves no abort listener behind', getEventListeners(controller.signal, 'abort').length, 0);
@@ -137,7 +159,7 @@ try {
   }
 
   // ---- create / read / update ----
-  {
+  if (inPart('basics')) {
     const created = createTask(sampleSpec({ keep_running: true, time_limit_ms: 600000, queue_model: 'qwen3.5:4b' }));
     truthy('createTask: id is 6 lowercase hex chars', /^[0-9a-f]{6}$/.test(created.id));
     eq('createTask: starts queued with no stop reason', [created.state, created.stop_reason], ['queued', null]);
@@ -170,7 +192,7 @@ try {
   }
 
   // ---- ids ----
-  {
+  if (inPart('basics')) {
     const seen = new Set();
     for (let count = 0; count < 20; count++) {
       const id = newTaskId();
@@ -182,7 +204,7 @@ try {
   }
 
   // ---- index.json and listTasks ----
-  {
+  if (inPart('basics')) {
     const first = createTask(sampleSpec({ title: 'first', created_at: 1000 }));
     const third = createTask(sampleSpec({ title: 'third', created_at: 3000, worker: 'local', hold: true }));
     const second = createTask(sampleSpec({ title: 'second', created_at: 2000, project: path.join(scratch, 'other') }));
@@ -219,7 +241,7 @@ try {
   }
 
   // ---- the index keeps at most 200 rows, newest first, and never drops an unfinished task; folders stay ----
-  {
+  if (inPart('basics')) {
     // Folders written straight to disk: createTask rebuilds the index each
     // time, which is slow 200 times over. A final createTask rebuilds it.
     const writeFolders = (template, count, makeState) => {
@@ -260,7 +282,7 @@ try {
   }
 
   // ---- a reader never sees invalid JSON during rapid updates ----
-  {
+  if (inPart('basics')) {
     const task = createTask(sampleSpec());
     const stateFile = path.join(dataHome(), 'tasks', task.id, 'state.json');
     const indexFile = path.join(dataHome(), 'index.json');
@@ -302,7 +324,7 @@ try {
   }
 
   // ---- two processes updating one task lose no write ----
-  {
+  if (inPart('basics')) {
     const task = createTask(sampleSpec());
     const goFile = path.join(scratch, 'go-writers');
     const writerScript = path.join(scratch, 'writer.mjs');
@@ -354,7 +376,7 @@ try {
   }
 
   // ---- breaking a stale lock never takes a live holder's lock ----
-  {
+  if (inPart('basics')) {
     const task = createTask(sampleSpec());
     const lockPath = path.join(taskFolder(task.id), '.lock');
     const goFile = path.join(scratch, 'go-breakers');
@@ -427,7 +449,7 @@ try {
   }
 
   // ---- a stale lock that cannot be broken ends in an error, not a spin ----
-  {
+  if (inPart('basics')) {
     const task = createTask(sampleSpec());
     const lockPath = path.join(taskFolder(task.id), '.lock');
     const plantStaleLock = () => {
@@ -477,7 +499,7 @@ try {
   }
 
   // ---- a lock's owner file that is refused for a moment (a virus scanner on Windows) ----
-  {
+  if (inPart('basics')) {
     const task = createTask(sampleSpec());
     const lockPath = path.join(taskFolder(task.id), '.lock');
     const ownerPath = path.join(lockPath, 'owner');
@@ -565,7 +587,7 @@ try {
   }
 
   // ---- heartbeat ----
-  {
+  if (inPart('basics')) {
     beat('instance-a');
     const beatFile = path.join(dataHome(), 'servers', 'instance-a.json');
     const written = JSON.parse(fs.readFileSync(beatFile, 'utf8'));
@@ -613,7 +635,7 @@ try {
   }
 
   // ---- per-project settings ----
-  {
+  if (inPart('basics')) {
     const project = path.join(scratch, 'My Projects', 'Имя');
     const fenceDefaults = { codex: 'fenced', agy: 'fenced', local: 'fenced', opencode: 'fenced' };
     eq('projectSettings: defaults for an unknown project', projectSettings(project), { workers_edit: 'auto', git: 'ask', fence: fenceDefaults });
@@ -716,7 +738,7 @@ try {
       }
     }
   }
-  {
+  if (inPart('basics')) {
     const defaults = loadWith({}).settings.delegate;
     eq('settings.delegate: defaults', defaults, {
       table: { code: 'codex', research: 'agy', review: 'agy', private: 'local' },
@@ -791,7 +813,7 @@ try {
   }
 
   // ---- routing words and the default table ----
-  {
+  if (inPart('basics')) {
     eq('parseWorkerWord: Gemini is agy', parseWorkerWord('Gemini'), { worker: 'agy', nickname: null });
     eq('parseWorkerWord: local:fast carries the nickname', parseWorkerWord('local:fast'), { worker: 'local', nickname: 'fast' });
     eq('parseWorkerWord: local:vision-best is a nickname', parseWorkerWord('local:vision-best'), { worker: 'local', nickname: 'vision-best' });
@@ -835,7 +857,7 @@ try {
   }
 
   // ---- git: where a task works ----
-  {
+  if (inPart('basics')) {
     const withHistory = { isRepo: true, hasCommit: true, root: 'R', copiesSupported: true };
     const noGit = { isRepo: false, hasCommit: false, root: null, copiesSupported: true };
     const emptyRepo = { isRepo: true, hasCommit: false, root: 'R', copiesSupported: true };
@@ -858,7 +880,7 @@ try {
   }
 
   // ---- git: guard, setup, snapshot, copy ----
-  {
+  if (inPart('git')) {
     const gitFixtures = path.join(scratch, 'git fixtures');
     fs.mkdirSync(gitFixtures, { recursive: true });
     const gitSync = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1215,6 +1237,104 @@ try {
       updateTask(owned.id, { start_commit: ownedCopy.start_commit });
       truthy('endSnapshot: snapshots the copy against the start commit it is given', /^[0-9a-f]{40}$/.test(await endSnapshot(ownedCopy.worktree, project, ownedCopy.start_commit)));
       await removeCopy(project, { id: owned.id, worktree: ownedCopy.worktree, branch: ownedCopy.branch }, { keepBranch: false });
+    }
+
+    // ---- removeCopy: a copy goes whole or not at all ----
+    {
+      const project = path.join(gitFixtures, 'copy removal');
+      for (const folder of ['aa', 'mm', 'zz']) {
+        fs.mkdirSync(path.join(project, folder), { recursive: true });
+        fs.writeFileSync(path.join(project, folder, 'f.txt'), folder + '\n');
+      }
+      gitSync(project, 'init');
+      commitAll(project, 'first');
+      // Windows refuses to move or delete a folder that is a process's working folder; elsewhere the removal just works.
+      if (process.platform === 'win32') {
+        const busy = await makeCopy(project, 'b5b5b5');
+        const holder = await holdFolder(path.join(busy.worktree, 'mm'));
+        let refusal = null;
+        try {
+          await removeCopy(project, { id: 'b5b5b5', ...busy }, { keepBranch: true });
+        } catch (error) {
+          refusal = error.message;
+        } finally {
+          await holder.release();
+        }
+        truthy('removeCopy in use: it says so', refusal !== null);
+        eq('removeCopy in use: every file of the copy is still there', ['.git', 'aa/f.txt', 'mm/f.txt', 'zz/f.txt'].filter((file) => !fs.existsSync(path.join(busy.worktree, file))), []);
+        eq('removeCopy in use: the end snapshot sees no deletion', await changedFiles(project, busy.start_commit, await endSnapshot(busy.worktree, project, busy.start_commit)), []);
+        await removeCopy(project, { id: 'b5b5b5', ...busy });
+        eq('removeCopy: once it is free the copy goes', [fs.existsSync(busy.worktree), gitSync(project, 'worktree', 'list', '--porcelain').includes('b5b5b5')], [false, false]);
+      }
+      const plain = await makeCopy(project, 'b6b6b6');
+      await removeCopy(project, { id: 'b6b6b6', ...plain });
+      eq('removeCopy: nothing is left in the worktrees folder', fs.readdirSync(path.join(dataHome(), 'worktrees')).filter((name) => name.includes('b6b6b6')), []);
+      // What an earlier removal moved aside but could not delete.
+      const leftover = path.join(dataHome(), 'worktrees', '.removing-b7b7b7-0a0b0c0d');
+      fs.mkdirSync(path.join(leftover, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(leftover, 'src', 'x.txt'), 'x\n');
+      eq('pruneOrphans: a copy moved aside earlier is deleted, and is not counted as a copy', [await pruneOrphans(project), fs.existsSync(leftover)], [[], false]);
+
+      // ---- git's worktree records: only consult's own are ever forgotten ----
+      // The user's worktree, on a drive that is unplugged for the moment.
+      const usersWorktree = path.join(gitFixtures, 'the user worktree');
+      gitSync(project, 'worktree', 'add', '-q', '--detach', usersWorktree);
+      fs.writeFileSync(path.join(usersWorktree, 'staged.txt'), 'staged\n');
+      gitSync(usersWorktree, 'add', '-A');
+      fs.renameSync(usersWorktree, `${usersWorktree} away`);
+      const lockedCopy = await makeCopy(project, 'b8b8b8');
+      gitSync(project, 'worktree', 'lock', lockedCopy.worktree);
+      fs.rmSync(lockedCopy.worktree, { recursive: true, force: true });
+      const goneCopy = await makeCopy(project, 'b9b9b9');
+      fs.rmSync(goneCopy.worktree, { recursive: true, force: true });
+      await pruneOrphans(project);
+      const removedCopy = await makeCopy(project, 'babab1');
+      await removeCopy(project, { id: 'babab1', ...removedCopy });
+      fs.renameSync(`${usersWorktree} away`, usersWorktree);
+      let usersStatus;
+      try { usersStatus = gitSync(usersWorktree, 'status', '--short').trim(); } catch (error) { usersStatus = `broken: ${error.message}`; }
+      eq('git records: the user\'s own worktree, away during a start and a copy removal, still works', usersStatus, 'A  staged.txt');
+      const records = gitSync(project, 'worktree', 'list', '--porcelain');
+      eq('git records: consult\'s copies that are gone are forgotten, a locked one is not', [records.includes('b9b9b9'), records.includes('babab1'), records.includes('b8b8b8')], [false, false, true]);
+      eq('removeCopy: the branch of the removed copy went too', gitSync(project, 'branch', '--list', 'consult/babab1').trim(), '');
+      const lockedWhole = await makeCopy(project, 'babab2');
+      gitSync(project, 'worktree', 'lock', lockedWhole.worktree);
+      let lockRefusal = null;
+      try { await removeCopy(project, { id: 'babab2', ...lockedWhole }); } catch (error) { lockRefusal = error.message; }
+      eq('removeCopy: a copy locked in git is refused and left whole', [/locked/.test(lockRefusal ?? ''), fs.existsSync(path.join(lockedWhole.worktree, 'aa', 'f.txt'))], [true, true]);
+    }
+
+    // ---- a task's snapshots are kept from git's garbage collection ----
+    {
+      const project = path.join(gitFixtures, 'pinned snapshots');
+      fs.mkdirSync(project, { recursive: true });
+      fs.writeFileSync(path.join(project, 'a.txt'), 'a\n');
+      gitSync(project, 'init');
+      commitAll(project, 'first');
+      const isThere = (commit) => { try { gitSync(project, 'cat-file', '-e', `${commit}^{commit}`); return true; } catch (_) { return false; } };
+      const copy = await makeCopy(project, 'cacac1');
+      fs.writeFileSync(path.join(copy.worktree, 'a.txt'), 'the task\'s\n');
+      const firstEnd = await endSnapshot(copy.worktree, project, copy.start_commit);
+      gitSync(project, 'gc', '-q', '--prune=now');
+      eq('end snapshot: git gc leaves it', isThere(firstEnd), true);
+      eq('end snapshot: it has a ref of its own, which is no branch and no tag', [gitSync(project, 'rev-parse', 'refs/consult/cacac1/end').trim() === firstEnd, gitSync(project, 'branch', '-a', '--format=%(refname:short)').split(/\s+/).filter((name) => /cacac1/.test(name)), gitSync(project, 'tag', '--list').trim()], [true, ['consult/cacac1'], '']);
+      const remote = path.join(gitFixtures, 'pinned snapshots remote.git');
+      gitSync(gitFixtures, 'init', '--bare', remote);
+      gitSync(project, 'remote', 'add', 'origin', remote);
+      gitSync(project, '-c', 'push.default=current', 'push', '-q', 'origin');
+      gitSync(project, 'push', '-q', '--all', 'origin');
+      eq('end snapshot: git push does not send it', gitSync(remote, 'for-each-ref', '--format=%(refname)').includes('refs/consult'), false);
+      fs.writeFileSync(path.join(copy.worktree, 'a.txt'), 'the follow-up\'s\n');
+      const secondEnd = await endSnapshot(copy.worktree, project, copy.start_commit);
+      eq('end snapshot: the ref follows the newest one', gitSync(project, 'rev-parse', 'refs/consult/cacac1/end').trim(), secondEnd);
+      const otherCopy = await makeCopy(project, 'cacac2');
+      await endSnapshot(otherCopy.worktree, project, otherCopy.start_commit);
+      const deleteTaskRefs = gitNamespace.deleteTaskRefs ?? (async () => {});
+      await deleteTaskRefs(project, 'cacac1');
+      eq('deleteTaskRefs: only that task\'s refs go', gitSync(project, 'for-each-ref', '--format=%(refname)', 'refs/consult').trim(), 'refs/consult/cacac2/end');
+      await pruneOrphans(project);
+      eq('pruneOrphans: a removed orphan copy takes its refs along', gitSync(project, 'for-each-ref', '--format=%(refname)', 'refs/consult').trim(), '');
+      await deleteTaskRefs(path.join(gitFixtures, 'no such project'), 'cacac1');
     }
 
     // ---- mergeCopy: a finished copy goes back file by file, the index untouched ----
@@ -1641,11 +1761,58 @@ try {
         eq('mergeCopy held rename: nothing conflicted or skipped', [merged.conflicts, merged.skipped], [[], []]);
         await removeCopy(project, { id: 'mc0013', worktree: copy.worktree, branch: copy.branch }, { keepBranch: false });
       }
+
+      // A renamed file is never gone from the project: the old one goes only once the new one is there.
+      {
+        const lf = (text) => text.replace(/\r\n/g, '\n');
+        const project = makeMergeProject('merge rename order', { 'a.txt': 'one\ntwo\nthree\n', 'plain': 'p1\np2\np3\n', 'odd': 'o1\no2\no3\n', 'Readme.md': 'r1\nr2\nr3\n', 'moved.txt': 'm1\nm2\nm3\n' });
+        const copy = await makeCopy(project, 'mc0014');
+        fs.mkdirSync(path.join(copy.worktree, 'docs'));
+        fs.renameSync(path.join(copy.worktree, 'a.txt'), path.join(copy.worktree, 'docs', 'a.txt'));
+        for (const [oldName, newName] of [['plain', 'plain/inside.txt'], ['odd', 'odd/NAME~1.txt']]) {
+          const content = fs.readFileSync(path.join(copy.worktree, oldName));
+          fs.rmSync(path.join(copy.worktree, oldName));
+          fs.mkdirSync(path.join(copy.worktree, oldName));
+          fs.writeFileSync(path.join(copy.worktree, newName), content);
+        }
+        gitSync(copy.worktree, 'mv', 'Readme.md', 'README.md');
+        gitSync(copy.worktree, 'mv', 'moved.txt', 'new place.txt');
+        gitSync(copy.worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'renames');
+        const endSha = await endSnapshot(copy.worktree, project, copy.start_commit);
+        // The user made a FILE named docs meanwhile.
+        fs.writeFileSync(path.join(project, 'docs'), 'the user\'s file');
+        const merged = await mergeCopy(project, { start_commit: copy.start_commit, end_commit: endSha });
+        const skippedPaths = merged.skipped.map((entry) => entry.path).sort();
+        eq('mergeCopy rename: a new path that cannot be written keeps the old file, and both are reported', [fs.existsSync(path.join(project, 'a.txt')), fs.readFileSync(path.join(project, 'docs'), 'utf8'), skippedPaths], [true, 'the user\'s file', ['a.txt', 'docs/a.txt', 'odd', 'odd/NAME~1.txt']]);
+        eq('mergeCopy rename: a change of letter case only keeps the content, under the new name', [fs.readdirSync(project).filter((name) => /^readme\.md$/i.test(name)), lf(readText(project, 'README.md'))], [['README.md'], 'r1\nr2\nr3\n']);
+        eq('mergeCopy rename: a file that becomes a folder of its own name', [fs.existsSync(path.join(project, 'plain', 'inside.txt')), merged.applied.includes('plain/inside.txt')], [true, true]);
+        eq('mergeCopy rename: the same, but the new file cannot be written: the old file is back', [fs.statSync(path.join(project, 'odd')).isFile() && lf(readText(project, 'odd')), merged.applied.includes('odd')], ['o1\no2\no3\n', false]);
+        eq('mergeCopy rename: an ordinary move goes through', [fs.existsSync(path.join(project, 'moved.txt')), fs.existsSync(path.join(project, 'new place.txt'))], [false, true]);
+
+        // The next merge has only the skipped files left to do.
+        fs.rmSync(path.join(project, 'docs'));
+        const again = await mergeCopy(project, { start_commit: endSha, end_commit: endSha, carried: [{ path: 'a.txt', base: copy.start_commit }, { path: 'docs/a.txt', base: copy.start_commit }] });
+        eq('mergeCopy rename: tried again, it is applied whole', [again.applied.slice().sort(), again.skipped, fs.existsSync(path.join(project, 'a.txt')), lf(readText(project, 'docs/a.txt'))], [['a.txt', 'docs/a.txt'], [], false, 'one\ntwo\nthree\n']);
+
+        // The old file was all that was left, but the new one is gone again with a file in its folder's place.
+        writeText(project, 'a.txt', 'one\r\ntwo\r\nthree\r\n');
+        fs.rmSync(path.join(project, 'docs'), { recursive: true });
+        fs.writeFileSync(path.join(project, 'docs'), 'a file again');
+        const blockedAgain = await mergeCopy(project, { start_commit: endSha, end_commit: endSha, carried: [{ path: 'a.txt', base: copy.start_commit }] });
+        eq('mergeCopy rename: the old file is not deleted while the new one is not there', [blockedAgain.applied, fs.existsSync(path.join(project, 'a.txt'))], [[], true]);
+
+        // Only the delete of the old file was left; the user went on editing the new one.
+        writeText(project, 'moved.txt', 'm1\r\nm2\r\nm3\r\n');
+        writeText(project, 'new place.txt', 'the user\'s later edit\n');
+        const onlyOld = await mergeCopy(project, { start_commit: endSha, end_commit: endSha, carried: [{ path: 'moved.txt', base: copy.start_commit }] });
+        eq('mergeCopy rename: with only the old file left to delete, the new one is not merged again', [onlyOld.applied, onlyOld.conflicts, fs.existsSync(path.join(project, 'moved.txt')), readText(project, 'new place.txt')], [['moved.txt'], [], false, 'the user\'s later edit\n']);
+        await removeCopy(project, { id: 'mc0014', worktree: copy.worktree, branch: copy.branch }, { keepBranch: false });
+      }
     }
   }
 
   // ---- worker command lines and stream parsers ----
-  {
+  if (inPart('basics')) {
     const fixtureDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'fixtures', 'delegate');
     const fixtureLines = (name) => fs.readFileSync(path.join(fixtureDir, name), 'utf8').split(/\r?\n/).filter(Boolean);
     const briefText = '# Brief\nAdd retries to the fetcher.\n';
@@ -1813,6 +1980,7 @@ try {
       [codexResumed.args.slice(0, 2), codexResumed.args.includes('sandbox_mode=workspace-write'), codexResumed.args.slice(-2), ['-s', '-C', '--color'].some((flag) => codexResumed.args.includes(flag)), codexResumed.args.includes('sandbox_workspace_write.network_access=true'), codexResumed.args.includes('hooks')],
       [['exec', 'resume'], true, [codexThread, '-'], false, true, true]);
     eq('codex resume: the follow-up alone is the stdin text and the process runs in the folder', [codexResumed.stdinText, codexResumed.cwd], ['Also add a test.', codexFolder]);
+    eq('codex: a start and a resume both run with approvals off', [codexWriteCommand, codexResumed].map((command) => command.args.includes('approval_policy=never')), [true, true]);
     const codexResumedRead = workerCommand({ ...createTask(sampleSpec({ worker: 'codex', mode: 'read' })), worker_session: codexThread }, { settings: defaultSettings, resume: true });
     eq('codex resume (read task): read-only override, no network, the continue prompt behind the read-only reminder', [codexResumedRead.args.includes('sandbox_mode=read-only'), codexResumedRead.args.some((arg) => arg.includes('network_access')), codexResumedRead.stdinText], [true, false, `${READ_ONLY_REMINDER}\n\n${CONTINUE_PROMPT}`]);
     throws('codex resume: no session to resume', () => workerCommand(codexTask, { settings: defaultSettings, resume: true }));
@@ -2317,7 +2485,7 @@ try {
   // home, the projects and the worker script all sit under paths with a space
   // and Cyrillic (Review Focus 5); the worker, its cmd.exe shell and a
   // grandchild all start through the real spawn path.
-  {
+  if (inPart('supervisor-runs', 'supervisor-cases', 'supervisor-workers', 'supervisor-queue')) {
     const fixtureRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'fixtures', 'delegate');
     const supervisorHome = path.join(scratch, 'delegate Имя home');
     const projectsRoot = path.join(scratch, 'проекты Имя projects');
@@ -2424,13 +2592,13 @@ try {
     const leftoverFakeProcesses = () => {
       let output;
       if (process.platform === 'win32') {
-        const script = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(node|cmd)\\.exe$' -and $_.CommandLine -and ($_.CommandLine -like '*fake-worker.js*' -or $_.CommandLine -like '*consult-fake-grandchild*') } | ForEach-Object { $_.ProcessId }";
+        const script = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(node|cmd)\\.exe$' -and $_.CommandLine -like '*" + runTag + "*' -and ($_.CommandLine -like '*fake-worker.js*' -or $_.CommandLine -like '*consult-fake-grandchild*') } | ForEach-Object { $_.ProcessId }";
         output = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true });
       } else {
         const listing = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' });
         const found = [];
         for (const row of listing.split('\n')) {
-          if (!/\bnode\b.*(fake-worker\.js|consult-fake-grandchild)/.test(row)) continue; // only node processes, not a shell whose command line mentions them
+          if (!row.includes(runTag) || !/\bnode\b.*(fake-worker\.js|consult-fake-grandchild)/.test(row)) continue; // only node processes, not a shell whose command line mentions them
           const pid = row.trim().split(/\s+/)[0];
           if (pid !== String(process.pid)) found.push(pid);
         }
@@ -3088,7 +3256,7 @@ try {
         // The test process is alive, but it is no supervisor and has not beaten for a minute: a recycled pid.
         updateTask(task.id, { supervisor_pid: process.pid, supervisor_beat_at: Date.now() - 60000 });
         const pid = launchWith(task, { FAKE_SCENARIO: 'ok' });
-        const done = await waitForTask(task.id, hasEnded, 8000);
+        const done = await waitForTask(task.id, hasEnded);
         eq('supervisor claim: a live pid without a recent beat does not block the new supervisor', [done.state, done.supervisor_pid], ['done', pid]);
       } });
 
@@ -3127,7 +3295,7 @@ try {
         eq('supervisor project filter: a worker found only in the project is not run', [failedTask.state, failedTask.summary.includes('only inside the project folder')], ['failed', true]);
       } });
 
-      await runInPool(scenarios, 4);
+      if (inPart('supervisor-runs')) await runInPool(scenarios, 4);
 
       // ---- fix round 1, in this process (hooks the real supervisor processes cannot be handed) ----
       const runCase = async (name, body) => {
@@ -3148,6 +3316,7 @@ try {
         for (const [name, value] of Object.entries(extra)) setEnv(name, value);
       };
 
+      if (inPart('supervisor-cases')) {
       await runCase('log and store faults', async () => {
         const task = newTask();
         fs.mkdirSync(path.join(taskFolder(task.id), 'log.jsonl')); // the log cannot be written
@@ -3251,7 +3420,8 @@ try {
           settings: codexSettings, pollMs: 100,
           io: { rolloutLimits: () => { throw new Error('rollout unreadable'); } }
         });
-        await waitForTask(task.id, isRunning, 10000);
+        // The rollout is read only for a session the worker has named, which can come after `running` on a busy PC.
+        await waitForTask(task.id, (current) => isRunning(current) && current.worker_session !== null, 10000);
         fs.writeFileSync(path.join(taskFolder(task.id), 'cancel'), '');
         const cancelled = await waitForTask(task.id, hasEnded, 10000);
         eq('supervisor error after stop: the stop\'s state is kept', cancelled.state, 'cancelled');
@@ -3473,9 +3643,10 @@ try {
         eq('supervisor slow start: the gap before the first poll is not a resume, so the stale heartbeat still counts', [stopped.state, stopped.stop_reason], ['stopped', 'session-closed']);
         await within(finished, 5000);
       });
+      }
 
       // ---- in this process: what the real supervisor processes cannot be handed ----
-      {
+      if (inPart('supervisor-workers')) {
         // A local task: the brief goes in a file, the key reaches the worker's environment only, admission is asked.
         const KEY = 'sk-fake-test-key-0123456789abcdef';
         const localSettings = {
@@ -3512,7 +3683,7 @@ try {
         restoreEnv();
       }
 
-      {
+      if (inPart('supervisor-workers')) {
         // A fenced pi task, run through the fake worker with the Codex lookup and the sandbox check injected.
         const piSettings = { timeout_ms: 180000, local_runner: 'llama-swap', 'llama-swap.url': 'http://127.0.0.1:9292/v1', delegate: { time_limit_ms: BACKSTOP_MS } };
         const piOptions = (overrides = {}) => ({
@@ -3824,7 +3995,7 @@ try {
         });
       }
 
-      {
+      if (inPart('supervisor-workers')) {
         // opencode tasks, run through the fake worker. Injection points (options of runSupervisor): findOpencode, findCodex,
         // readFreeModels, sandboxCheck, returnSessions; options.io.recordLimitHit and options.io.lastLimits for the limit records.
         const modelA = 'opencode/model-a';
@@ -3988,6 +4159,49 @@ try {
           fs.rmSync(limitsFile(), { force: true });
         });
 
+        await runCase('opencode: every run records when its own worker started', async () => {
+          fs.rmSync(limitsFile(), { force: true });
+          const task = newTask({ worker: 'opencode', mode: 'read' });
+          useFakeWorker('opencode-ratelimit-then-answer', { FAKE_LIMITED_MODEL: modelA, FAKE_RETRY_AFTER_MS: '600000' });
+          const spawns = [];
+          const watching = { updateTask: (id, changes) => { if (changes.state === 'running') spawns.push(changes); return updateTask(id, changes); } };
+          await runSupervisor(task.id, opencodeOptions({ io: watching }));
+          const [first, second] = spawns;
+          eq('supervisor opencode: two runs, one started_at, and a worker_started_at of its own for each',
+            [spawns.length, second?.started_at === first?.started_at, first?.worker_started_at >= first?.started_at, second?.worker_started_at > first?.worker_started_at, readTask(task.id).worker_started_at === second?.worker_started_at],
+            [2, true, true, true, true]);
+          fs.rmSync(limitsFile(), { force: true });
+        });
+
+        await runCase('opencode: the OpenRouter key and home paths a worker prints stay out of the task\'s files and summary', async () => {
+          const paidFor = 'openrouter/fake/model:free';
+          const fakeKey = 'fake-openrouter-key-0123456789abcdefghijklmnop';
+          setEnv('OPENROUTER_API_KEY', fakeKey);
+          const options = () => opencodeOptions({
+            settings: { delegate: { time_limit_ms: BACKSTOP_MS }, opencode: { models: [paidFor] } },
+            readFreeModels: async () => ({ ok: true, free: [paidFor] })
+          });
+          const leaks = (text) => [text.includes(fakeKey.slice(0, 12)), text.includes(os.homedir())];
+          const fileOf = (task, name) => fs.readFileSync(path.join(taskFolder(task.id), name), 'utf8');
+
+          // The answer: the key sits where the one-line summary is cut.
+          const answered = newTask({ worker: 'opencode', mode: 'read' });
+          useFakeWorker('opencode-answer', { FAKE_ANSWER: `${'x'.repeat(100)} {KEY} in ${os.homedir()}` });
+          await runSupervisor(answered.id, options());
+          const done = readTask(answered.id);
+          eq('supervisor opencode key: done, and the summary shows no part of the key', [done.state, leaks(done.summary)[0]], ['done', false]);
+          eq('supervisor opencode key: none of it in log.jsonl, final.md or stderr.log',
+            ['log.jsonl', 'final.md', 'stderr.log'].map((name) => leaks(fileOf(answered, name))[0]), [false, false, false]);
+
+          // An error text: the home folder is scrubbed too, and the key cut by the length limit does not survive.
+          const failedOne = newTask({ worker: 'opencode', mode: 'read' });
+          useFakeWorker('opencode-error', { FAKE_ERROR_MESSAGE: `cannot read ${os.homedir()} ${'y'.repeat(260 - os.homedir().length)} {KEY}` });
+          await runSupervisor(failedOne.id, options());
+          const failedRecord = readTask(failedOne.id);
+          eq('supervisor opencode key: a failure summary holds neither the key nor the home path', [failedRecord.state, ...leaks(failedRecord.summary)], ['failed', false, false]);
+          eq('supervisor opencode key: nor does its log hold the key', leaks(fileOf(failedOne, 'log.jsonl'))[0], false);
+        });
+
         await runCase('opencode: a rate limit holds the model for the throttled hold, not for the 1 s retryAfterMs', async () => {
           fs.rmSync(limitsFile(), { force: true });
           const task = newTask({ worker: 'opencode', mode: 'read' });
@@ -4090,7 +4304,7 @@ try {
         });
       }
 
-      {
+      if (inPart('supervisor-queue')) {
         // A codex task never asks for local admission.
         const task = newTask();
         let asked = 0;
@@ -4101,7 +4315,7 @@ try {
         restoreEnv();
       }
 
-      {
+      if (inPart('supervisor-queue')) {
         // Waiting for admission: still queued, and a cancel ends it without a worker.
         const task = newTask({ worker: 'local', model: 'fake-model', mode: 'read' });
         let signalSeen = null;
@@ -4122,7 +4336,7 @@ try {
         restoreEnv();
       }
 
-      {
+      if (inPart('supervisor-queue')) {
         // Anything that goes wrong ends in a failed task with the message, not a throw.
         const badModel = newTask({ model: '-rf' });
         await runSupervisor(badModel.id, { settings: { delegate: { time_limit_ms: BACKSTOP_MS } }, pollMs: 100 });
@@ -4140,7 +4354,7 @@ try {
 
       // ---- Task 8: local admission, the queue, and consult's own local calls ----
       // Fake runners only (fakeServer); a fresh data home so no earlier task counts as running.
-      {
+      if (inPart('supervisor-queue')) {
         const admissionHome = path.join(scratch, 'local admission home');
         process.env.CONSULT_DELEGATE_HOME = admissionHome;
         const servers = [];
@@ -4731,7 +4945,7 @@ try {
   }
 
   // ---- Task 9: usage limits (limits.json, the codex rollout fallback, the policy) ----
-  {
+  if (inPart('basics')) {
     const limitsHome = path.join(scratch, 'limits home');
     const limitsCodexHome = path.join(scratch, 'limits codex home');
     const previousDelegateHome = process.env.CONSULT_DELEGATE_HOME;
@@ -5036,7 +5250,7 @@ try {
   }
 
   // ---- Task 10 (a): what the tools build on (store fields, diff stat, rollout tail, exports) ----
-  {
+  if (inPart('basics')) {
     const previousDelegateHome = process.env.CONSULT_DELEGATE_HOME;
     const previousCodexHome = process.env.CODEX_HOME;
     const toolsHome = path.join(scratch, 'tools base home');
@@ -5101,7 +5315,6 @@ try {
       })();
 
       guarded('workers: rollout tail', () => {
-        eq('lastRateLimitsIn is still exported from the workers module', typeof workersNamespace.lastRateLimitsIn, 'function');
         const junkLine = JSON.stringify({ type: 'response_item', payload: { text: 'x'.repeat(1000) } }) + '\n';
         const sessionFolder = path.join(toolsCodexHome, 'sessions', '2026', '10', '27');
         fs.mkdirSync(sessionFolder, { recursive: true });
@@ -5184,13 +5397,15 @@ try {
   // Handlers are called the way consult.js calls them. Most use a stub for the
   // supervisor launch; the copy start and the follow-up run a real supervisor
   // with the fake worker.
-  {
+  if (inPart('tools', 'sweep')) {
     const toolsRoot = path.join(scratch, 'tools Имя root');
     const toolsDataHome = path.join(toolsRoot, 'data');
     const toolsCodexHome = path.join(toolsRoot, 'codex');
     const fakeUserHome = path.join(toolsRoot, 'user home');
     const fixtureDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'fixtures', 'delegate');
-    const fakeWorkerPath = path.join(fixtureDirectory, 'fake-worker.js');
+    const fakeWorkerPath = path.join(toolsRoot, 'worker', 'fake-worker.js'); // a copy of this run's own, so the leftover check sees only this run's processes
+    fs.mkdirSync(path.dirname(fakeWorkerPath), { recursive: true });
+    fs.copyFileSync(path.join(fixtureDirectory, 'fake-worker.js'), fakeWorkerPath);
     const previousEnv = {};
     for (const name of ['CONSULT_DELEGATE_HOME', 'CONSULT_PROJECTS_FILE', 'CODEX_HOME', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ID']) previousEnv[name] = process.env[name];
     process.env.CONSULT_DELEGATE_HOME = toolsDataHome;
@@ -5315,7 +5530,7 @@ try {
     };
 
     try {
-      if (toolsModule !== null) {
+      if (toolsModule !== null && inPart('tools')) {
         await guardedAsync('tools: definitions', async () => {
           const names = toolsModule.DELEGATE_TOOLS.map((tool) => tool.name);
           eq('the eight tools are defined', names, ['delegate', 'delegate_status', 'delegate_list', 'delegate_result', 'delegate_merge', 'delegate_send', 'delegate_cancel', 'delegate_wait']);
@@ -5406,6 +5621,11 @@ try {
           eq('delegate opencode: a failed price check is an error naming why', [priceListDown.isError, priceListDown.text.includes('price list')], [true, true]);
           const paid = await call('delegate', briefArgs({ worker: 'opencode', mode: 'read', model: 'opencode/gpt-6-paid' }), opencodeContext());
           eq('delegate opencode: a paid model is refused with the free list', [paid.isError, paid.text.includes('is not a free opencode model'), paid.text.includes('opencode/big-pickle')], [true, true, true]);
+          const halfLoaded = () => opencodeContext({ readFreeModels: async () => ({ ok: true, free: ['openrouter/some/model:free'], settled: false }) });
+          const halfNamed = await call('delegate', briefArgs({ worker: 'opencode', mode: 'read', model: 'opencode/big-pickle' }), halfLoaded());
+          const halfDefault = await call('delegate', briefArgs({ worker: 'opencode', mode: 'read' }), halfLoaded());
+          eq('delegate opencode: a half-loaded model list says so, not that the model is not free',
+            [halfNamed, halfDefault].map((reply) => [reply.isError, /did not load in time/.test(reply.text)]), [[true, true], [true, true]]);
           let listings = 0;
           const insideProject = await call('delegate', briefArgs({ worker: 'opencode', mode: 'read' }), opencodeContext({
             findOpencode: () => ({ path: path.join(project, 'node_modules', 'opencode.exe') }),
@@ -6042,6 +6262,264 @@ try {
           eq('skipped and changed again: with the later version', Array.from(fs.readFileSync(path.join(again.repo, 'y.bin'))), [0, 7, 7, 7]);
         });
 
+        await guardedAsync('delegate_merge: files that were not applied can be merged later', async () => {
+          const repo = makeRepo('git repo merge again', { 'readme.txt': 'hello\n', 'a.txt': 'one\ntwo\nthree\n' });
+          const task = await finishedCopy(repo, { 'docs/n.txt': 'new work\n', 'ok.txt': 'ok\n' });
+          fs.writeFileSync(path.join(repo, 'docs'), 'the user\'s file');
+          const first = await call('delegate_merge', { id: task.id }, contextFor(repo));
+          eq('merge again: a file that could not be written leaves the task done, with its copy', [first.value?.state, first.value?.applied, first.value?.skipped?.map((entry) => entry.path), first.value?.copy_removed, readTask(task.id).state], ['done', ['ok.txt'], ['docs/n.txt'], false, 'done']);
+          truthy('merge again: the reply names the file and says delegate_merge can be called again', /docs\/n\.txt/.test(first.value?.note) && /delegate_merge/.test(first.value?.note) && /again/.test(first.value?.note));
+          eq('merge again: Clear asks before it throws that file away', toolsModule.clearPlan(readTask(task.id)), 'confirm-partly-merged');
+          const openTasks = async () => (await call('delegate_status', {}, contextFor(repo))).value.tasks.map((row) => [row.id, row.state, row.files_left]);
+          eq('merge again: delegate_status without an id lists it, with how many files are left', await openTasks(), [[task.id, 'done', 1]]);
+          eq('merge again: it stays reported, so nobody is woken for the same merge', typeof readTask(task.id).reported_at, 'number');
+          fs.rmSync(path.join(repo, 'docs'));
+          const second = await call('delegate_merge', { id: task.id }, contextFor(repo));
+          eq('merge again: once merged it is off that list', await openTasks(), []);
+          eq('merge again: the second merge applies only what was left, and the task is merged', [second.value?.state, second.value?.applied, second.value?.skipped, second.value?.copy_removed, fs.existsSync(path.join(repo, 'docs', 'n.txt'))], ['merged', ['docs/n.txt'], [], true, true]);
+
+          // The same after a conflict: with the markers gone, the merge goes on with what was skipped.
+          const both = await finishedCopy(repo, { 'later/n.txt': 'more work\n', 'readme.txt': 'theirs\n' });
+          fs.writeFileSync(path.join(repo, 'later'), 'the user\'s file');
+          fs.writeFileSync(path.join(repo, 'readme.txt'), 'mine\n');
+          const clash = await call('delegate_merge', { id: both.id }, contextFor(repo));
+          eq('merge again: a conflict and a skipped file', [clash.value?.state, clash.value?.conflicts, clash.value?.skipped?.length, toolsModule.clearPlan(readTask(both.id))], ['conflict', ['readme.txt'], 1, 'confirm-partly-merged']);
+          fs.writeFileSync(path.join(repo, 'readme.txt'), 'resolved\n');
+          const stillBlocked = await call('delegate_merge', { id: both.id }, contextFor(repo));
+          eq('merge again: resolved, but the file still cannot be written: not merged yet', [stillBlocked.value?.state, stillBlocked.value?.skipped?.length, fs.existsSync(both.worktree)], ['done', 1, true]);
+          fs.rmSync(path.join(repo, 'later'));
+          const finished = await call('delegate_merge', { id: both.id }, contextFor(repo));
+          eq('merge again: then it is', [finished.value?.state, finished.value?.applied, fs.existsSync(path.join(repo, 'later', 'n.txt')), fs.readFileSync(path.join(repo, 'readme.txt'), 'utf8')], ['merged', ['later/n.txt'], true, 'resolved\n']);
+
+          // A path that can never be applied does not hold the task open, but its copy is not cleared unasked.
+          const never = await finishedCopy(repo, { 'NAME~1.txt': 'short name\n' });
+          const neverMerged = await call('delegate_merge', { id: never.id }, contextFor(repo));
+          eq('merge again: a file consult never writes: merged, the copy kept, Clear asks', [neverMerged.value?.state, neverMerged.value?.copy_removed, fs.existsSync(never.worktree), toolsModule.clearPlan(readTask(never.id))], ['merged', false, true, 'confirm-partly-merged']);
+          eq('clearPlan: unapplied files are confirmed whatever a follow-up ended as; a copy already gone has none to lose',
+            [...['failed', 'stopped', 'cancelled', 'merged'].map((state) => ({ state })), { state: 'merged', copy_removed: true }].map((fields) => toolsModule.clearPlan({ mode: 'write', location: 'copy', reported_at: 1, unmerged_paths: [{ path: 'x', base: 'y' }], ...fields })),
+            ['confirm-partly-merged', 'confirm-partly-merged', 'confirm-partly-merged', 'confirm-partly-merged', 'now']);
+        });
+
+        await guardedAsync('a follow-up without changes after a conflict and a skipped file', async () => {
+          const repo = makeRepo('git repo quiet follow-up', { 'readme.txt': 'hello\n', 'b.txt': 'base\n' });
+          const task = await finishedCopy(repo, { 'docs/n.txt': 'new work\n', 'b.txt': 'theirs\n' });
+          updateTask(task.id, { worker_session: '5eed5eed-0000-4000-8000-000000000004' });
+          fs.writeFileSync(path.join(repo, 'docs'), 'the user\'s file');
+          fs.writeFileSync(path.join(repo, 'b.txt'), 'mine\n');
+          await call('delegate_merge', { id: task.id }, contextFor(repo));
+          const quietFollowUp = async (id) => {
+            const sent = await call('delegate_send', { id, message: 'a question' }, contextFor(repo));
+            const current = readTask(id);
+            updateTask(id, { state: 'done', end_commit: await endSnapshot(current.worktree, repo, current.start_commit) });
+            return sent.isError;
+          };
+          eq('quiet follow-up: it is taken', await quietFollowUp(task.id), false);
+          fs.rmSync(path.join(repo, 'docs'));
+          const seen = await call('delegate_result', { id: task.id }, contextFor(repo));
+          eq('quiet follow-up: the result keeps the copy and names what is not in the project yet', [seen.value?.copy_removed, fs.existsSync(task.worktree), /docs\/n\.txt/.test(seen.value?.note), /b\.txt/.test(seen.value?.note)], [undefined, true, true, true]);
+          const marked = await call('delegate_merge', { id: task.id }, contextFor(repo));
+          eq('quiet follow-up: with markers still in the project the merge is refused and writes nothing', [marked.isError, /marker/.test(marked.text) && marked.text.includes('b.txt'), readTask(task.id).state, fs.existsSync(path.join(repo, 'docs'))], [true, true, 'done', false]);
+          fs.writeFileSync(path.join(repo, 'b.txt'), 'resolved\n');
+          const merged = await call('delegate_merge', { id: task.id }, contextFor(repo));
+          eq('quiet follow-up: resolved, the merge applies the skipped file too', [merged.value?.state, merged.value?.applied, fs.existsSync(path.join(repo, 'docs', 'n.txt')), fs.readFileSync(path.join(repo, 'b.txt'), 'utf8')], ['merged', ['docs/n.txt'], true, 'resolved\n']);
+
+          // Only a conflict, nothing skipped: the markers alone keep the task open.
+          const clash = await finishedCopy(repo, { 'b.txt': 'theirs again\n' });
+          updateTask(clash.id, { worker_session: '5eed5eed-0000-4000-8000-000000000005' });
+          fs.writeFileSync(path.join(repo, 'b.txt'), 'mine again\n');
+          await call('delegate_merge', { id: clash.id }, contextFor(repo));
+          await quietFollowUp(clash.id);
+          const clashSeen = await call('delegate_result', { id: clash.id }, contextFor(repo));
+          eq('quiet follow-up, conflict only: the copy stays while markers are left', [clashSeen.value?.copy_removed, fs.existsSync(clash.worktree)], [undefined, true]);
+          const clashMarked = await call('delegate_merge', { id: clash.id }, contextFor(repo));
+          eq('quiet follow-up, conflict only: not merged with markers left', [clashMarked.isError, readTask(clash.id).state], [true, 'done']);
+
+          // A copy that an earlier version removed too early: its files are still in git.
+          const early = await finishedCopy(repo, { 'early.txt': 'early\n' });
+          updateTask(early.id, { copy_removed: true, worktree: null, merged_commit: early.end_commit, unmerged_paths: [{ path: 'early.txt', base: early.start_commit }] });
+          const late = await call('delegate_merge', { id: early.id }, contextFor(repo));
+          eq('a copy already removed with a file not applied: the merge still applies it', [late.value?.state, late.value?.applied, fs.existsSync(path.join(repo, 'early.txt'))], ['merged', ['early.txt'], true]);
+        });
+
+        await guardedAsync('a follow-up at the same time as a result or a merge', async () => {
+          const repo = makeRepo('git repo races', { 'readme.txt': 'hello\n' });
+          const resumable = async (files) => updateTask((await finishedCopy(repo, files)).id, { worker_session: '5eed5eed-0000-4000-8000-000000000006' });
+          const send = (id) => call('delegate_send', { id, message: 'go on' }, contextFor(repo));
+          // Whichever call wins, a follow-up that started has its copy.
+          const outcomeOf = (id, sent) => {
+            const after = readTask(id);
+            if (sent.isError) return after.state !== 'queued' ? 'refused' : 'refused but queued';
+            return after.state === 'queued' && after.copy_removed !== true && fs.existsSync(after.worktree ?? 'none') ? 'started with its copy' : `started, but: ${after.state}, copy ${after.worktree}`;
+          };
+          const empty = await resumable({});
+          const [, sentWithResult] = await Promise.all([call('delegate_result', { id: empty.id }, contextFor(repo)), send(empty.id)]);
+          truthy('race result/send: a started follow-up has its copy', ['refused', 'started with its copy'].includes(outcomeOf(empty.id, sentWithResult)));
+          eq('race result/send: a follow-up that is waiting is not marked as seen', sentWithResult.isError || readTask(empty.id).reported_at === null, true);
+          const changed = await resumable({ 'one.txt': 'one\n' });
+          const [, sentWithMerge] = await Promise.all([call('delegate_merge', { id: changed.id }, contextFor(repo)), send(changed.id)]);
+          truthy('race merge/send: a started follow-up has its copy', ['refused', 'started with its copy'].includes(outcomeOf(changed.id, sentWithMerge)));
+
+          // The follow-up lands in the middle of the other call.
+          let duringRemoval;
+          const removeWithSend = (id) => async (...args) => { duringRemoval = await send(id); return removeCopy(...args); };
+          const emptyToo = await resumable({});
+          const seen = await call('delegate_result', { id: emptyToo.id }, contextFor(repo, { removeCopy: removeWithSend(emptyToo.id) }));
+          eq('send while a result removes the copy: refused', [duringRemoval.isError, seen.value?.copy_removed, readTask(emptyToo.id).state, readTask(emptyToo.id).clearing], [true, true, 'done', false]);
+          eq('send after a result removed the copy: refused', [(await send(emptyToo.id)).isError, readTask(emptyToo.id).state], [true, 'done']);
+          let duringMerge;
+          let clearDuringMerge;
+          const merging = await resumable({ 'two.txt': 'two\n' });
+          const mergedMeanwhile = await call('delegate_merge', { id: merging.id }, contextFor(repo, {
+            mergeCopy: async (...args) => { duringMerge = await send(merging.id); return mergeCopy(...args); },
+            removeCopy: async (...args) => {
+              duringRemoval = await send(merging.id);
+              await toolsModule.claimForClear(merging.id, repo, true).catch((error) => { clearDuringMerge = error.message; });
+              return removeCopy(...args);
+            }
+          }));
+          eq('send and clear while a merge writes and removes the copy: refused', [duringMerge.isError, duringRemoval.isError, typeof clearDuringMerge, mergedMeanwhile.value?.state, mergedMeanwhile.value?.copy_removed, readTask(merging.id).state, readTask(merging.id).clearing], [true, true, 'string', 'merged', true, 'merged', false]);
+          eq('clear while a merge holds the task: it names the merge', [/a merge/.test(clearDuringMerge ?? ''), /being cleared/.test(clearDuringMerge ?? '')], [true, false]);
+          const abandoned = await resumable({ 'four.txt': 'four\n' });
+          for (const [purpose, words] of [['merge', /a merge/], ['removal', /the removal of its unchanged copy/], ['clear', /already being cleared/]]) {
+            updateTask(abandoned.id, { clearing: true, clearing_at: Date.now() - 60000, clearing_token: 'dead', clearing_for: purpose });
+            const refusal = await toolsModule.claimForClear(abandoned.id, repo, true).then(() => 'claimed', (error) => error.message);
+            eq(`clear of a task held for ${purpose}: it says what holds it and when it frees itself`, [words.test(refusal), /within 10 minutes/.test(refusal)], [true, true]);
+          }
+          const failing = await resumable({ 'three.txt': 'three\n' });
+          const failedMerge = await call('delegate_merge', { id: failing.id }, contextFor(repo, { mergeCopy: async () => { throw new Error('git broke'); } }));
+          eq('a merge that fails leaves the task free for the next call', [failedMerge.isError, readTask(failing.id).state, readTask(failing.id).clearing, (await send(failing.id)).isError], [true, 'done', false, false]);
+        });
+
+        await guardedAsync('delegate_merge: what a merge was made from survives git gc', async () => {
+          const repo = makeRepo('git repo gc between merges', { 'readme.txt': 'hello\n', 'c.txt': 'base\n' });
+          const task = await finishedCopy(repo, { 'c.txt': 'theirs\n' });
+          fs.writeFileSync(path.join(repo, 'c.txt'), 'mine\n');
+          await call('delegate_merge', { id: task.id }, contextFor(repo));
+          fs.writeFileSync(path.join(repo, 'c.txt'), 'resolved\n');
+          fs.writeFileSync(path.join(task.worktree, 'd.txt'), 'follow-up\n');
+          updateTask(task.id, { state: 'done', end_commit: await endSnapshot(task.worktree, repo, task.start_commit), merge_result: null });
+          gitIn(repo, 'gc', '-q', '--prune=now');
+          const second = await call('delegate_merge', { id: task.id }, contextFor(repo));
+          eq('gc between merges: the second merge still knows what the first applied', [second.value?.state, second.value?.applied, second.text.includes('failed')], ['merged', ['d.txt'], false]);
+        });
+
+        await guardedAsync('delegate_merge: held files are remembered when it can be merged later', async () => {
+          for (const isFollowedUp of [false, true]) {
+            const name = isFollowedUp ? 'held, then a follow-up' : 'held, then merged again';
+            const repo = makeRepo(`git repo ${name}`, { 'readme.txt': 'hello\n', '.github/old.yml': 'name: old\n' });
+            const task = await finishedCopy(repo, { '.github/ci.yml': 'name: ci\n', 'docs/n.txt': 'new work\n' });
+            updateTask(task.id, { worker_session: '5eed5eed-0000-4000-8000-000000000007' });
+            fs.rmSync(path.join(task.worktree, '.github', 'old.yml'));
+            updateTask(task.id, { end_commit: await endSnapshot(task.worktree, repo, task.start_commit) });
+            fs.writeFileSync(path.join(repo, 'docs'), 'the user\'s file');
+            const first = await call('delegate_merge', { id: task.id }, contextFor(repo));
+            eq(`${name}: two held files and one that could not be written`, [first.value?.state, first.value?.held?.length, first.value?.skipped?.length], ['done', 2, 1]);
+            if (isFollowedUp) {
+              await call('delegate_send', { id: task.id, message: 'a question' }, contextFor(repo));
+              updateTask(task.id, { state: 'done', end_commit: await endSnapshot(task.worktree, repo, task.start_commit) });
+            }
+            fs.rmSync(path.join(repo, 'docs'));
+            const second = await call('delegate_merge', { id: task.id }, contextFor(repo));
+            eq(`${name}: the next merge still lists both, the delete too, and keeps the copy`,
+              [second.value?.state, second.value?.applied, second.value?.held?.map((entry) => entry.path).sort(), second.value?.task_copies?.map((entry) => entry.task_copy), second.value?.copy_removed, fs.existsSync(task.worktree), /NOT applied/.test(second.value?.note)],
+              ['merged', ['docs/n.txt'], ['.github/ci.yml', '.github/old.yml'], ['.github/ci.yml.task'], false, true, true]);
+          }
+        });
+
+        await guardedAsync('delegate_merge: folders and files that trade places', async () => {
+          const long = Array.from({ length: 30 }, (_, index) => `line ${index}`).join('\n') + '\n';
+          const lf = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+          // The copy's folder goes and a file of its name comes.
+          const folderToFile = async (repo, folder, content) => {
+            const task = await finishedCopy(repo, {});
+            fs.rmSync(path.join(task.worktree, folder), { recursive: true });
+            fs.writeFileSync(path.join(task.worktree, folder), content);
+            return updateTask(task.id, { end_commit: await endSnapshot(task.worktree, repo, task.start_commit) });
+          };
+          for (const [name, content] of [['renamed', long], ['other content', 'something else\n']]) {
+            const repo = makeRepo(`git repo folder to file ${name}`, { 'readme.txt': 'hello\n', 'notes/index.md': long });
+            const task = await folderToFile(repo, 'notes', content);
+            const merged = await call('delegate_merge', { id: task.id }, contextFor(repo));
+            eq(`folder to file, ${name}: the first merge does it`, [merged.value?.state, merged.value?.skipped, fs.statSync(path.join(repo, 'notes')).isFile() && lf(path.join(repo, 'notes'))], ['merged', [], content]);
+          }
+
+          const several = makeRepo('git repo folder of several to file', { 'readme.txt': 'hello\n', 'notes/a.md': long, 'notes/deep/b.md': 'b\n', 'notes/z.md': 'z\n' });
+          const severalTask = await folderToFile(several, 'notes', long);
+          const severalMerged = await call('delegate_merge', { id: severalTask.id }, contextFor(several));
+          eq('folder of several files to file: the first merge does it', [severalMerged.value?.state, severalMerged.value?.skipped, fs.statSync(path.join(several, 'notes')).isFile()], ['merged', [], true]);
+
+          const occupied = makeRepo('git repo folder with the user\'s file', { 'readme.txt': 'hello\n', 'notes/index.md': long });
+          const occupiedTask = await folderToFile(occupied, 'notes', long);
+          fs.mkdirSync(path.join(occupied, 'notes', 'empty'));
+          fs.writeFileSync(path.join(occupied, 'notes', 'mine.txt'), 'mine\n');
+          const blocked = await call('delegate_merge', { id: occupiedTask.id }, contextFor(occupied));
+          eq('folder to file with a file of the user\'s in it: skipped, and nothing in the folder is touched', [blocked.value?.state, blocked.value?.skipped?.map((entry) => entry.path).sort(), fs.readdirSync(path.join(occupied, 'notes')).sort()], ['done', ['notes', 'notes/index.md'], ['empty', 'index.md', 'mine.txt']]);
+          fs.unlinkSync(path.join(occupied, 'notes', 'mine.txt'));
+          const freed = await call('delegate_merge', { id: occupiedTask.id }, contextFor(occupied));
+          eq('folder to file: once that file is gone the next merge finishes', [freed.value?.state, freed.value?.skipped, fs.statSync(path.join(occupied, 'notes')).isFile()], ['merged', [], true]);
+
+          // The user removed the folder by hand before the merge was called again.
+          const byHand = makeRepo('git repo folder removed by hand', { 'readme.txt': 'hello\n', 'notes/index.md': long });
+          const byHandTask = await folderToFile(byHand, 'notes', long);
+          updateTask(byHandTask.id, { merged_commit: byHandTask.end_commit, unmerged_paths: [{ path: 'notes', base: byHandTask.start_commit }, { path: 'notes/index.md', base: byHandTask.start_commit }] });
+          fs.rmSync(path.join(byHand, 'notes'), { recursive: true });
+          const settled = await call('delegate_merge', { id: byHandTask.id }, contextFor(byHand));
+          eq('folder removed by hand: the merge finishes', [settled.value?.state, settled.value?.skipped, fs.statSync(path.join(byHand, 'notes')).isFile()], ['merged', [], true]);
+
+          const deleted = makeRepo('git repo delete under a file', { 'readme.txt': 'hello\n', 'd/x.txt': 'x\n' });
+          const deletedTask = await finishedCopy(deleted, { 'n.txt': 'n\n' });
+          fs.unlinkSync(path.join(deletedTask.worktree, 'd', 'x.txt'));
+          updateTask(deletedTask.id, { end_commit: await endSnapshot(deletedTask.worktree, deleted, deletedTask.start_commit) });
+          fs.rmSync(path.join(deleted, 'd'), { recursive: true });
+          fs.writeFileSync(path.join(deleted, 'd'), 'the user\'s file\n');
+          const deleteMerged = await call('delegate_merge', { id: deletedTask.id }, contextFor(deleted));
+          eq('a delete below what is a file now is already done, and that file stays', [deleteMerged.value?.state, deleteMerged.value?.applied?.slice().sort(), fs.readFileSync(path.join(deleted, 'd'), 'utf8')], ['merged', ['d/x.txt', 'n.txt'], 'the user\'s file\n']);
+        });
+
+        await guardedAsync('files to retry: the advice fits the state', async () => {
+          const repo = makeRepo('git repo retry advice', { 'readme.txt': 'hello\n' });
+          const partly = async (state, overrides = {}) => {
+            const task = await finishedCopy(repo, { [`${state}.txt`]: 'new\n' });
+            return updateTask(task.id, { state, merged_commit: task.end_commit, unmerged_paths: [{ path: `${state}.txt`, base: task.start_commit }], reported_at: 5, ...overrides });
+          };
+          const noteOf = async (task) => (await call('delegate_result', { id: task.id }, contextFor(repo))).value?.note ?? '';
+          const clearRefusalOf = (task) => toolsModule.claimForClear(task.id, repo, false).then(() => 'claimed', (error) => error.message);
+
+          const old = await partly('merged', { merge_result: { applied: [], conflicts: [], skipped: [{ path: 'merged.txt', reason: 'EBUSY' }], held: [], task_copies: [] } });
+          truthy('a merged task with files to retry: result and Clear advise the merge', /delegate_merge/.test(await noteOf(old)) && /delegate_merge/.test(await clearRefusalOf(old)));
+          const retried = await call('delegate_merge', { id: old.id }, contextFor(repo));
+          eq('a merged task with files to retry can be merged again', [retried.value?.state, retried.value?.applied, retried.value?.copy_removed, fs.existsSync(path.join(repo, 'merged.txt'))], ['merged', ['merged.txt'], true, true]);
+          truthy('and then it is final', (await call('delegate_merge', { id: old.id }, contextFor(repo))).isError);
+          const noEnd = await partly('merged', { end_commit: null });
+          const noEndMerge = await call('delegate_merge', { id: noEnd.id }, contextFor(repo));
+          eq('a merged task without its end snapshot keeps the clear error', [noEndMerge.isError, /no end snapshot/.test(noEndMerge.text)], [true, true]);
+
+          for (const state of ['cancelled', 'failed', 'stopped']) {
+            const resumable = await partly(state, { worker_session: '5eed5eed-0000-4000-8000-000000000008' });
+            truthy(`${state} with a session: a follow-up is advised`, /delegate_send/.test(await noteOf(resumable)) && /delegate_send/.test(await clearRefusalOf(resumable)));
+            const stuck = await partly(state);
+            const stuckNote = await noteOf(stuck);
+            const stuckRefusal = await clearRefusalOf(stuck);
+            // Tool errors and notes may write the home folder as ~, so the copy is looked for by its last folders.
+            const copyName = path.join('worktrees', stuck.id);
+            eq(`${state} without a session: the copy is named, no call that would refuse`, [stuckNote.includes(copyName), stuckRefusal.includes(copyName), /delegate_(send|merge)/.test(stuckNote + stuckRefusal)], [true, true, false]);
+          }
+        });
+
+        await guardedAsync('delegate_send, delegate_merge: a copy that lost its files', async () => {
+          // What a removal that stopped halfway left in earlier versions: the .git file goes first.
+          const repo = makeRepo('git repo half a copy', { 'readme.txt': 'hello\n', 'src/kept.txt': 'kept\n' });
+          const half = await finishedCopy(repo, {});
+          updateTask(half.id, { worker_session: '5eed5eed-0000-4000-8000-000000000003' });
+          fs.rmSync(path.join(half.worktree, '.git'));
+          fs.rmSync(path.join(half.worktree, 'src'), { recursive: true });
+          updateTask(half.id, { end_commit: await endSnapshot(half.worktree, repo, half.start_commit) });
+          const sent = await call('delegate_send', { id: half.id, message: 'go on' }, contextFor(repo));
+          eq('half a copy: a follow-up is refused, naming the copy as incomplete', [sent.isError, /incomplete/.test(sent.text), readTask(half.id).state], [true, true, 'done']);
+          const merged = await call('delegate_merge', { id: half.id }, contextFor(repo));
+          eq('half a copy: the merge is refused and the project keeps its files', [merged.isError, /incomplete/.test(merged.text), fs.existsSync(path.join(repo, 'src', 'kept.txt')), readTask(half.id).state], [true, true, true, 'done']);
+        });
+
         await guardedAsync('delegate_result: a follow-up that changed nothing after a merge keeps the undo branch', async () => {
           const repo = makeRepo('git repo result keeps branch', { 'readme.txt': 'hello\n', 'c.txt': 'base\n' });
           const clashing = await finishedCopy(repo, { 'c.txt': 'theirs\n' });
@@ -6329,7 +6807,7 @@ try {
       }
 
       // ---- dead supervisors and the startup sweeps ----
-      if (sweepModule !== null) {
+      if (sweepModule !== null && inPart('sweep')) {
         await guardedAsync('sweep: elapsedSeconds reads ps etime, which macOS has and etimes is not', async () => {
           eq('elapsedSeconds: mm:ss, hh:mm:ss and dd-hh:mm:ss',
             [sweepModule.elapsedSeconds('   00:05\n'), sweepModule.elapsedSeconds('01:02:03'), sweepModule.elapsedSeconds('2-01:02:03')],
@@ -6470,6 +6948,23 @@ try {
             for (const pid of [worker.pid, grandchildPid, bystander.pid]) {
               if (isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch (_) { /* already gone */ } }
             }
+          }
+        });
+
+        // opencode after a rate limit: the worker is the second run's, long after the task's started_at.
+        await guardedAsync('sweep: the worker of a later run is told by worker_started_at', async () => {
+          const project = makePlainFolder('plain sweep later run');
+          const worker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+          worker.unref();
+          const task = createTask({ worker: 'opencode', mode: 'read', location: 'here', project, title: 'second run', brief: 'b\n' });
+          updateTask(task.id, { state: 'running', started_at: Date.now() - 10 * 60000, worker_started_at: Date.now(), worker_pid: worker.pid, supervisor_pid: await deadPidNow(), supervisor_beat_at: Date.now() });
+          try {
+            await sweepModule.sweepDeadSupervisors({ project, launch: () => 1, env: process.env });
+            const killedBy = Date.now() + 15000;
+            while (isAlive(worker.pid) && Date.now() < killedBy) await sleep(100);
+            eq('sweep: a worker started long after the task is killed', [readTask(task.id).state, isAlive(worker.pid)], ['stopped', false]);
+          } finally {
+            if (isAlive(worker.pid)) { try { process.kill(worker.pid, 'SIGKILL'); } catch (_) { /* already gone */ } }
           }
         });
 
@@ -6713,12 +7208,12 @@ try {
     const leftovers = (() => {
       try {
         if (process.platform === 'win32') {
-          const script = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(node|cmd)\\.exe$' -and $_.CommandLine -and ($_.CommandLine -like '*fake-worker.js*' -or $_.CommandLine -like '*consult-fake-grandchild*') } | ForEach-Object { $_.ProcessId }";
+          const script = "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(node|cmd)\\.exe$' -and $_.CommandLine -like '*" + runTag + "*' -and ($_.CommandLine -like '*fake-worker.js*' -or $_.CommandLine -like '*consult-fake-grandchild*') } | ForEach-Object { $_.ProcessId }";
           return execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).split(/\s+/).filter(Boolean);
         }
         const found = [];
         for (const row of execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' }).split('\n')) {
-          if (/\bnode\b.*(fake-worker\.js|consult-fake-grandchild)/.test(row)) found.push(row.trim().split(/\s+/)[0]);
+          if (row.includes(runTag) && /\bnode\b.*(fake-worker\.js|consult-fake-grandchild)/.test(row)) found.push(row.trim().split(/\s+/)[0]);
         }
         return found.filter((pid) => pid !== String(process.pid));
       } catch (_) {
@@ -6732,7 +7227,7 @@ try {
   // The script is spawned the way the pane spawns it: its own node process, one
   // JSON object on stdout. Own data folder, projects file, codex home and user
   // home; never the person's.
-  {
+  if (inPart('door')) {
     const doorRoot = path.join(scratch, 'door Имя root');
     const doorHome = path.join(doorRoot, 'user home');
     const doorCodexHome = path.join(doorRoot, 'codex');
@@ -6822,6 +7317,9 @@ try {
         const mergedRow = shown.json.rows?.find((row) => row.id === merged.id) ?? {};
         const conflictRow = shown.json.rows?.find((row) => row.id === conflicted.id) ?? {};
         eq('door show: a merged row counts the files applied, a conflict row names its first file', [mergedRow.merged_files, mergedRow.first_conflict, conflictRow.first_conflict], [3, null, 'src/auth.ts']);
+        const partly = addTask(projectA, { title: 'partly merged', location: 'copy', created_at: now - 4600 }, { state: 'done', reported_at: 70000, unmerged_paths: [{ path: 'a', base: 'b' }, { path: 'c', base: 'b' }, { path: 'link', base: 'b', permanent: true }] });
+        const partlyRows = (await runDoor(projectA, 'show')).json.rows;
+        eq('door show: files a later merge can still apply are counted', [partlyRows?.find((row) => row.id === partly.id)?.files_left, partlyRows?.find((row) => row.id === merged.id)?.files_left], [2, 0]);
         eq('door show: a row with no merge has neither', [shown.json.rows?.find((row) => row.id === running.id)?.merged_files, shown.json.rows?.find((row) => row.id === running.id)?.first_conflict], [null, null]);
         const doneRow = shown.json.rows?.find((row) => row.id === done.id) ?? {};
         eq('door show: a row carries what the tab needs', {
@@ -6908,6 +7406,15 @@ try {
         eq('door show: research and review the same show as that value', (await runDoor(projectA, 'show')).json.settings?.table?.research_review, 'local');
         fs.writeFileSync(globalSettingsPath, '---\nopencode.models: opencode/big-pickle, openrouter/google/gemma-4-31b-it:free\n---\n');
         eq('door show: the opencode models the settings name, in order (the tab shows them)', (await runDoor(projectA, 'show')).json.settings?.opencode, { models: ['opencode/big-pickle', 'openrouter/google/gemma-4-31b-it:free'] });
+        // opencode's limits are recorded per model: the tab's one line is limited only when every configured model is.
+        const opencodeLimit = async () => (await runDoor(projectA, 'show')).json.limits?.opencode;
+        recordLimitHit('opencode:opencode/big-pickle', { kind: 'exhausted', resets_at: Date.now() + 3600000 }, Date.now());
+        const oneLimited = await opencodeLimit();
+        eq('door show: opencode with one model limited and another free is ok', [oneLimited?.level, oneLimited?.note], ['ok', '']);
+        recordLimitHit('opencode:openrouter/google/gemma-4-31b-it:free', { kind: 'exhausted', resets_at: Date.now() + 2 * 3600000 }, Date.now());
+        const allLimited = await opencodeLimit();
+        eq('door show: opencode with every model limited is limited', allLimited?.level, 'full');
+        truthy('door show: the note says every model is, and names the one that frees first', /every free model/.test(allLimited?.note ?? '') && allLimited.note.includes('opencode/big-pickle'));
       });
 
       // ---- local_fence_check against a stub codex and pi on PATH ----
@@ -7097,6 +7604,18 @@ try {
           const copy = await makeCopy(repo, task.id);
           return updateTask(task.id, { worktree: copy.worktree, branch: copy.branch, start_commit: copy.start_commit, state, ...overrides });
         };
+        if (process.platform === 'win32') {
+          const inUse = await finishedWithCopy('failed');
+          fs.mkdirSync(path.join(inUse.worktree, 'zz'));
+          const holder = await holdFolder(path.join(inUse.worktree, 'zz'));
+          const refusedInUse = await runDoor(repo, 'clear', inUse.id);
+          await holder.release();
+          eq('door clear: a copy in use is an error and stays whole, with its branch, and the mark is off',
+            [typeof refusedInUse.json.error, fs.existsSync(path.join(inUse.worktree, 'readme.txt')), fs.existsSync(path.join(inUse.worktree, '.git')), gitIn(repo, 'branch', '--list', inUse.branch).includes(inUse.id), readTask(inUse.id).clearing],
+            ['string', true, true, true, false]);
+          await runDoor(repo, 'clear', inUse.id);
+          eq('door clear: once it is free the task goes', fs.existsSync(inUse.worktree) || fs.existsSync(taskFolder(inUse.id)), false);
+        }
         const failedTask = await finishedWithCopy('failed');
         truthy('door clear setup: the copy and its branch exist', fs.existsSync(failedTask.worktree) && gitIn(repo, 'branch', '--list', failedTask.branch).includes(failedTask.id));
         const cleared = await runDoor(repo, 'clear', failedTask.id);
@@ -7122,7 +7641,9 @@ try {
         fs.writeFileSync(path.join(doneTask.worktree, 'new.txt'), 'unmerged\n');
         const refusedDone = await runDoor(repo, 'clear', doneTask.id);
         eq('door clear: unmerged work is refused without discard, copy and branch intact', [typeof refusedDone.json.error, fs.existsSync(doneTask.worktree), gitIn(repo, 'branch', '--list', doneTask.branch).includes(doneTask.id)], ['string', true, true]);
+        await endSnapshot(doneTask.worktree, repo, doneTask.start_commit);
         const discardedDone = await runDoor(repo, 'clear', doneTask.id, '{"discard":true}');
+        eq('door clear: the task\'s snapshot refs go too', gitIn(repo, 'for-each-ref', '--format=%(refname)', 'refs/consult').trim(), '');
         eq('door clear: with discard the copy, the branch and the task are gone', [discardedDone.json.error, discardedDone.json.copy_removed, discardedDone.json.branch_deleted, fs.existsSync(doneTask.worktree), gitIn(repo, 'branch', '--list', doneTask.branch).trim(), fs.existsSync(taskFolder(doneTask.id))], [undefined, true, true, false, '', false]);
         eq('door clear: a discard leaves the user\'s repo as it was', [gitIn(repo, 'rev-parse', 'HEAD'), gitIn(repo, 'status', '--porcelain'), fs.existsSync(path.join(repo, 'new.txt'))], [headBefore, '', false]);
 
@@ -7248,12 +7769,13 @@ try {
         fs.writeFileSync(globalSettingsPath, original);
         const keep = await runDoor(projectA, 'save', JSON.stringify({ on_close: 'keep' }));
         eq('door save: on_close goes to the global file as delegate.on_close, every other byte kept', [keep.json.error, fs.readFileSync(globalSettingsPath, 'utf8')], [undefined, '---\r\n# my notes\r\ntimeout_ms: 600000\r\nlocal_runner: llama-swap\r\ndelegate.on_close: keep\r\n---\r\nBody text\r\n']);
-        eq('door save: a save that wrote the global file says so', keep.json.global_written, true);
+        eq('door save: a save that wrote the global file says so, and that it made the .bak', [keep.json.global_written, keep.json.backup_made, saved.json.backup_made], [true, true, false]);
         eq('door save: the first save keeps a .bak of the file as it was', fs.readFileSync(`${globalSettingsPath}.bak`, 'utf8'), original);
         const { local_fence_check: keptFenceCheck, ...keptSettings } = keep.json.settings;
         eq('door save: the reply leaves out local_fence_check (only show reads Codex)', keptFenceCheck, undefined);
         eq('door save: the settings come back as show reads them', keptSettings, { workers_edit: 'copy', table: { code: 'codex', research_review: 'agy', private: 'local' }, fence: { codex: 'fenced', agy: 'fenced', local: 'fenced', opencode: 'fenced' }, opencode: { models: ['opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle'] }, local_at_once: 'auto', on_close: 'keep', time_limit_min: 180 });
         const second = await runDoor(projectA, 'save', JSON.stringify({ time_limit_min: 45, local_at_once: 3, keep_backup: true }));
+        eq('door save: a save that kept the .bak made none', second.json.backup_made, false);
         eq('door save: keep_backup leaves the first .bak alone and still saves', [second.json.error, fs.readFileSync(`${globalSettingsPath}.bak`, 'utf8'), fs.readFileSync(globalSettingsPath, 'utf8').includes('delegate.time_limit_min: 45\r\n'), fs.readFileSync(globalSettingsPath, 'utf8').includes('delegate.local_at_once: 3\r\n')], [undefined, original, true, true]);
         eq('door save: the numbers come back as numbers', [second.json.settings?.time_limit_min, second.json.settings?.local_at_once], [45, 3]);
         const reset = await runDoor(projectA, 'save', JSON.stringify({ time_limit_min: null, keep_backup: true }));
@@ -7329,7 +7851,7 @@ try {
         fs.rmSync(globalSettingsPath);
         fs.rmSync(`${globalSettingsPath}.bak`, { force: true });
         const fresh = await runDoor(projectA, 'save', JSON.stringify({ on_close: 'keep' }));
-        eq('door save: with no global file one is made, and there is nothing to back up', [fresh.json.error, fs.readFileSync(globalSettingsPath, 'utf8'), fs.existsSync(`${globalSettingsPath}.bak`)], [undefined, '---\ndelegate.on_close: keep\n---\n', false]);
+        eq('door save: with no global file one is made, and there is nothing to back up', [fresh.json.error, fresh.json.backup_made, fs.readFileSync(globalSettingsPath, 'utf8'), fs.existsSync(`${globalSettingsPath}.bak`)], [undefined, false, '---\ndelegate.on_close: keep\n---\n', false]);
       });
 
       // ---- the output contract ----
@@ -7429,6 +7951,8 @@ try {
           ['merged', 'cancelled', 'failed', 'stopped'].map((state) => plan({ state })), ['now', 'now', 'now', 'now']);
         eq('clearPlan: a copy\'s unmerged work is confirmed, a conflict apart', [plan({}), plan({ state: 'held' }), plan({ state: 'paused-limit' }), plan({ state: 'conflict' })],
           ['confirm-discard', 'confirm-discard', 'confirm-discard', 'confirm-conflict']);
+        eq('clearPlan: work done since an earlier merge is confirmed as partly merged', [plan({ merged_commit: 'c' }), plan({ merged_commit: 'c', state: 'held' }), plan({ merged_commit: 'c', state: 'conflict' }), plan({ merged_commit: 'c', state: 'failed' })],
+          ['confirm-partly-merged', 'confirm-partly-merged', 'confirm-conflict', 'now']);
         eq('clearPlan: unmerged work done in place is confirmed as its own kind', plan({ location: 'here', state: 'conflict' }), 'confirm-in-place');
         eq('clearPlan: a read-only answer is confirmed until Claude has fetched it',
           [plan({ mode: 'read', location: 'here' }), plan({ mode: 'read', location: 'here', reported_at: 5 }), plan({ mode: 'read', state: 'conflict' })], ['confirm-unread', 'now', 'refuse']);

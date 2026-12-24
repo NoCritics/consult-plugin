@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { runCli } from './spawn-cli.js';
+import { runCli, cliSpawnOptions } from './spawn-cli.js';
 import { CONSULT_DEFAULTS } from './defaults.js';
 import { ensureCmd, SPAWN_OPTS, spawnableCmd } from './resolve-cmd.js';
 import {
@@ -34,8 +34,13 @@ export function codexTimeoutMs({ codex_timeout_ms, timeout_ms }) {
 // that blocks the stop makes codex keep working after its answer is done --
 // racing the timeout. So consult calls pass `--disable hooks` (codex's
 // per-invocation feature toggle, valid on `exec resume` too) unless asked.
-export function hookArgs(run_hooks) {
-  return run_hooks ? [] : ['--disable', 'hooks'];
+//
+// Approvals are off for every run (valid on `exec resume` too). Nobody is there
+// to answer one, and from 0.180 Codex hands a workspace-write run's requests to an
+// automatic reviewer, which can approve a command outside the sandbox. With
+// `never`, a command the sandbox refuses just fails.
+export function execPolicyArgs(run_hooks) {
+  return ['-c', 'approval_policy=never', ...(run_hooks ? [] : ['--disable', 'hooks'])];
 }
 
 // Per-call `run_hooks` (a tool argument) wins over the `codex_hooks` setting,
@@ -135,7 +140,7 @@ function readSessionTurn(session_id) {
   return { model: null, reasoning_effort: null };
 }
 
-// "gpt-6-astra (codex default)" when codex chose, the value alone when the
+// "gpt-6.3-astra (codex default)" when codex chose, the value alone when the
 // caller did, the bare note when it cannot be found.
 export function codexDefaultLabel(requested, resolved) {
   if (requested) return requested;
@@ -189,7 +194,7 @@ export async function askCodex({ prompt, model, reasoning_effort, sandbox = 'rea
   // Codex does not stream message text: each message arrives whole when it
   // completes, and `-o` is written only at exit. So after a timeout kill the
   // completed `agent_message` events in the JSONL are the only partial.
-  const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-s', sandbox, '-o', outFile, '--json', '--color', 'never', ...hookArgs(run_hooks)];
+  const args = ['exec', '--skip-git-repo-check', '--ephemeral', '-s', sandbox, '-o', outFile, '--json', '--color', 'never', ...execPolicyArgs(run_hooks)];
   if (model) args.push('-m', model);
   if (reasoning_effort) args.push('-c', reasoningCfg(reasoning_effort));
   // Repeat the flag per file rather than relying on `-i a b c` variadic
@@ -202,7 +207,7 @@ export async function askCodex({ prompt, model, reasoning_effort, sandbox = 'rea
     try {
       ({ latency_ms, stdout } = await runCli({ cmd: 'codex', args, prompt, timeout_ms, label: 'codex exec' }));
     } catch (e) {
-      throw codexTimeoutError(e, timeout_ms) ?? e;
+      throw codexTimeoutError(e, timeout_ms) ?? codexExitError(e) ?? e;
     }
 
     let response = '';
@@ -285,6 +290,15 @@ export function codexTimeoutError(e, timeout_ms) {
   });
 }
 
+// A non-zero exit usually comes with codex's own reason on stdout (an expired
+// login, a refused model), which says far more than the exit code and an empty
+// stderr. null for any other error, or when stdout names no reason.
+export function codexExitError(e) {
+  if (e?.kind !== 'nonzero_exit') return null;
+  const { failure } = parseCodexJsonl(e.stdout || '');
+  return failure ? noResponseError(failure, e.stdout) : null;
+}
+
 // Shared no-response error builder. Prefers codex's own failure message over a
 // raw stdout dump, and appends a re-auth hint when the failure looks like an
 // expired/absent token (the most common cause in practice).
@@ -303,7 +317,7 @@ export async function codexChatStart({ prompt, model, reasoning_effort, sandbox 
   validateModel(model);
   validateReasoningEffort(reasoning_effort);
 
-  const args = ['exec', '--skip-git-repo-check', '-s', sandbox, '--json', '--color', 'never', ...hookArgs(run_hooks)];
+  const args = ['exec', '--skip-git-repo-check', '-s', sandbox, '--json', '--color', 'never', ...execPolicyArgs(run_hooks)];
   if (model) args.push('-m', model);
   if (reasoning_effort) args.push('-c', reasoningCfg(reasoning_effort));
   args.push('-');
@@ -312,7 +326,7 @@ export async function codexChatStart({ prompt, model, reasoning_effort, sandbox 
   try {
     ({ stdout, latency_ms } = await runCli({ cmd: 'codex', args, prompt, timeout_ms, label: 'codex exec' }));
   } catch (e) {
-    throw codexTimeoutError(e, timeout_ms) ?? e;
+    throw codexTimeoutError(e, timeout_ms) ?? codexExitError(e) ?? e;
   }
   const { thread_id, response, failure } = parseCodexJsonl(stdout);
   if (!response) throw noResponseError(failure, stdout);
@@ -323,12 +337,14 @@ export async function codexChatStart({ prompt, model, reasoning_effort, sandbox 
 // No `model` param: chat-send inherits the model from the session that
 // `chat_start` created. The MCP schema for consult_chat_send mirrors this --
 // it doesn't accept a model override either.
-export async function codexChatSend({ session_id, prompt, run_hooks = false, timeout_ms = CODEX_TIMEOUT_FLOOR_MS }) {
+export async function codexChatSend({ session_id, prompt, sandbox = 'read-only', run_hooks = false, timeout_ms = CODEX_TIMEOUT_FLOOR_MS }) {
   requireString('prompt', prompt);
   validateSessionId(session_id);  // also closes argv injection surface for shell:true
 
-  // `codex exec resume` does NOT accept -s sandbox or --color (inherited from session).
-  const args = ['exec', 'resume', session_id, '--skip-git-repo-check', '--json', ...hookArgs(run_hooks)];
+  // `codex exec resume` does NOT accept -s or --color. It re-reads config.toml,
+  // so without the override a configured danger-full-access would reach a chat
+  // that began read-only.
+  const args = ['exec', 'resume', session_id, '--skip-git-repo-check', '--json', '-c', `sandbox_mode=${sandbox}`, ...execPolicyArgs(run_hooks)];
   // Resume re-reads config.toml for model and effort instead of keeping the
   // session's: a chat started at low effort would answer its next turn at the
   // configured xhigh. Pin both to the session's last turn. Values are checked
@@ -344,7 +360,7 @@ export async function codexChatSend({ session_id, prompt, run_hooks = false, tim
   try {
     ({ stdout, latency_ms } = await runCli({ cmd: 'codex', args, prompt, timeout_ms, label: 'codex exec resume' }));
   } catch (e) {
-    throw codexTimeoutError(e, timeout_ms) ?? e;
+    throw codexTimeoutError(e, timeout_ms) ?? codexExitError(e) ?? e;
   }
   const { response, failure } = parseCodexJsonl(stdout);
   if (!response) throw noResponseError(failure, stdout);
@@ -389,7 +405,7 @@ export async function codexLoginStatus({ timeout_ms = 10000 } = {}) {
     });
     const text = (stdout + '\n' + stderr).trim();
     const authenticated = code === 0 && !/not\s+logged\s+in|signed\s+out/i.test(text);
-    return { authenticated, exit_code: code, details: text };
+    return { authenticated, exit_code: code, details: scrubPii(text) };
   } catch (e) {
     return {
       authenticated: false,
@@ -398,6 +414,13 @@ export async function codexLoginStatus({ timeout_ms = 10000 } = {}) {
     };
   }
 }
+
+// codex colours its login text; the codes would end up inside the URL and code.
+const ANSI_RE = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
+// The one-time code of the device flow, ABCD-12345. The space after it says it has all arrived.
+const USER_CODE_RE = /(?<![\w-])[A-Z0-9]{4}-[A-Z0-9]{4,6}(?=\s)/;
+// The code is printed a few lines after the URL: how long to wait for it.
+const USER_CODE_WAIT_MS = 2000;
 
 // Detached background login. Returns as soon as the verification URL appears
 // in output; the codex process keeps running until the user finishes the
@@ -409,29 +432,44 @@ export async function codexLoginStart({ timeout_ms = 15000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(spawnableCmd(codex), ['login', '--device-auth'], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-      ...SPAWN_OPTS
+      ...SPAWN_OPTS,
+      // Its own process group on POSIX only: on Windows a detached cmd.exe
+      // loses everything codex prints, the URL with it.
+      ...cliSpawnOptions(process.platform)
     });
 
     let buf = '';
     let settled = false;
     const settle = (fn) => { if (settled) return; settled = true; clearTimeout(timer); fn(); };
 
+    let codeWait = null;
+    // What has arrived so far, without colour codes. Stripped as a whole: a
+    // code split between two chunks is not one until both are in.
+    const seen = () => {
+      const text = buf.replace(ANSI_RE, '');
+      return { text, url: text.match(/https?:\/\/[^\s)\]"'\x1b]+/)?.[0], user_code: text.match(USER_CODE_RE)?.[0] };
+    };
+    const succeed = () => {
+      const { text, url, user_code } = seen();
+      settle(() => {
+        clearTimeout(codeWait);
+        try { child.unref(); } catch (_) {}
+        resolve({ url, ...(user_code ? { user_code } : {}), pid: child.pid, raw: text.slice(0, 2000) });
+      });
+    };
     const tryResolve = () => {
       if (settled) return;
-      const m = buf.match(/https?:\/\/[^\s)\]"']+/);
-      if (m) {
-        settle(() => {
-          try { child.unref(); } catch (_) {}
-          resolve({ url: m[0], pid: child.pid, raw: buf.slice(0, 2000) });
-        });
-      }
+      const { url, user_code } = seen();
+      if (!url) return;
+      if (user_code) succeed();
+      else codeWait ??= setTimeout(succeed, USER_CODE_WAIT_MS);
     };
 
     child.stdout.on('data', d => { buf += d.toString('utf8'); tryResolve(); });
     child.stderr.on('data', d => { buf += d.toString('utf8'); tryResolve(); });
 
     const timer = setTimeout(() => {
+      if (seen().url) return succeed();
       settle(() => {
         try {
           if (process.platform === 'win32' && child.pid) {
@@ -449,6 +487,7 @@ export async function codexLoginStart({ timeout_ms = 15000 } = {}) {
     });
 
     child.on('close', (code) => {
+      if (seen().url) return succeed();
       settle(() => reject(new Error(`codex login exited (code=${code}) before producing a URL. Output:\n${buf.slice(0, 2000)}`)));
     });
   });

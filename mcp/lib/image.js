@@ -13,8 +13,7 @@
 // Deliberately dependency-free. PNG decoding needs only the built-in zlib,
 // and screenshots -- the dominant vision case for a coding tool -- are PNG.
 // JPEG/WebP/GIF cannot be resized without a real decoder, so for those we
-// read the dimensions from the header, warn, and send as-is. See
-// `resizeSupported` below.
+// read the dimensions from the header, warn, and send as-is.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -167,8 +166,6 @@ export function loadImages(paths) {
 // --- PNG decode / downscale / encode ----------------------------------------
 // Only PNG. Everything else needs a real codec, which would mean a dependency
 // on a project that currently has exactly one.
-
-export const resizeSupported = (type) => type === 'png';
 
 function crc32(buf) {
   let c;

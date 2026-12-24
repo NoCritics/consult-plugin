@@ -14,6 +14,8 @@ import { isLoopback } from './local.js';
 const MODELS_BUDGET_MS = 60_000;
 const FREE_CACHE_MS = 60 * 60 * 1000;
 const CATALOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const LISTING_RUNS_MAX = 3;
+const LISTED_NONE_OF_ITS_OWN = 'opencode listed no models of its own (its providers did not load in time); try again';
 const DEFAULT_CATALOG_URL = 'https://models.opencode.ai/experimental/v2.0/api.json';
 const NOT_INSTALLED = 'opencode is not installed (no opencode on PATH)';
 
@@ -67,6 +69,9 @@ export function opencodeEnvironment({ workFolder, workerTemp, config, openrouter
     XDG_DATA_HOME: workerTemp.data, XDG_CACHE_HOME: workerTemp.cache, XDG_STATE_HOME: workerTemp.state, XDG_CONFIG_HOME: workerTemp.config,
     OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1',
     GIT_OPTIONAL_LOCKS: '0',
+    // resolve-cmd.js sets this for our own children and the allow-list drops it. Without it an npm shim
+    // (codex.cmd) calls a `node` planted in the work folder, outside any sandbox.
+    NoDefaultCurrentDirectoryInExePath: '1',
     OPENCODE_CONFIG_CONTENT: JSON.stringify(config)
   });
 }
@@ -90,12 +95,12 @@ function listingEnvironment(cacheFolder) {
 
 // --standalone: without it opencode asks a background service, which fails when
 // the user's own opencode already holds the service port.
-function runBinary({ binary, args, env, cwd }) {
+function runBinary({ binary, args, env, cwd, timeoutMs = MODELS_BUDGET_MS }) {
   return new Promise((resolve) => {
     const child = spawn(binary, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...cliSpawnOptions(process.platform) });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => killTree(child, { group: true }), MODELS_BUDGET_MS);
+    const timer = setTimeout(() => killTree(child, { group: true }), timeoutMs);
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('error', (error) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr: error.message }); });
@@ -138,6 +143,28 @@ function isFree(model) {
   return input === 0 && output === 0;
 }
 
+// The model ids one `opencode models` prints, or { failure } when it fails.
+async function listOnce({ binary, cacheFolder, run }) {
+  const result = await run({ binary, args: ['models', '--standalone'], env: listingEnvironment(cacheFolder), cwd: cacheFolder, timeoutMs: MODELS_BUDGET_MS });
+  if (result.code !== 0) return { failure: `opencode models failed (exit ${result.code}): ${String(result.stderr).trim().slice(0, 300)}` };
+  const lines = String(result.stdout).replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/);
+  return { listed: lines.map((line) => line.trim()).filter((line) => /^[a-z0-9-]+\/\S+$/.test(line)) };
+}
+
+// opencode stops waiting for its providers after 5 s and still exits 0 (measured on 2.6.6 under load), so a
+// listing without any opencode/ model is unsettled and is run again. Answers { listed, settled }; an unsettled
+// one is the longest listing seen.
+async function listModels(options) {
+  let longest = [];
+  for (let runs = 0; runs < LISTING_RUNS_MAX; runs++) {
+    const listing = await listOnce(options);
+    if (listing.failure !== undefined) return longest.length === 0 ? listing : { listed: longest, settled: false };
+    if (listing.listed.some((id) => id.startsWith('opencode/'))) return { listed: listing.listed, settled: true };
+    if (listing.listed.length > longest.length) longest = listing.listed;
+  }
+  return { listed: longest, settled: false };
+}
+
 let freeCache = null;
 
 export async function readFreeModels({ binary, cacheFolder = defaultCatalogFolder(), run = runBinary, fetchText = fetchCatalog, env = process.env, now = Date.now } = {}) {
@@ -148,15 +175,10 @@ export async function readFreeModels({ binary, cacheFolder = defaultCatalogFolde
   fs.mkdirSync(cacheFolder, { recursive: true, mode: 0o700 });
   // The price list does not depend on the listing, so both load at once.
   const catalogLoad = loadCatalog(cacheFolder, fetchText, env, now()).then((catalog) => ({ catalog }), (error) => ({ error }));
-  const result = await run({ binary, args: ['models', '--standalone'], env: listingEnvironment(cacheFolder), cwd: cacheFolder, timeoutMs: MODELS_BUDGET_MS });
-  if (result.code !== 0) {
-    return { ok: false, reason: `opencode models failed (exit ${result.code}): ${String(result.stderr).trim().slice(0, 300)}` };
-  }
-
-  const listed = [];
-  for (const line of String(result.stdout).replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)) {
-    if (/^[a-z0-9-]+\/\S+$/.test(line.trim())) listed.push(line.trim());
-  }
+  const listing = await listModels({ binary, cacheFolder, run });
+  if (listing.failure !== undefined) return { ok: false, reason: listing.failure };
+  const { listed, settled } = listing;
+  if (!settled && listed.length === 0) return { ok: false, reason: LISTED_NONE_OF_ITS_OWN };
 
   const { catalog, error } = await catalogLoad;
   if (error) return { ok: false, reason: `opencode's price list is not available (${error.message}), so no model can be checked as free` };
@@ -166,19 +188,24 @@ export async function readFreeModels({ binary, cacheFolder = defaultCatalogFolde
     const slash = id.indexOf('/');
     if (isFree(catalog[id.slice(0, slash)]?.models?.[id.slice(slash + 1)])) free.push(id);
   }
+  // An unsettled list is not kept: the next call asks again.
+  if (!settled) return { ok: true, free, settled };
   freeCache = { cacheFolder, binary, free, at: now() };
   return { ok: true, free };
 }
 
-export function chooseModels({ listed, explicit, free }) {
+// `settled: false` (from readFreeModels) means opencode's own models may be missing, so a model not found
+// says nothing about whether it is free.
+export function chooseModels({ listed, explicit, free, settled = true }) {
   if (explicit) {
     if (free.includes(explicit)) return { ok: true, models: [explicit] };
+    if (!settled) return { ok: false, reason: LISTED_NONE_OF_ITS_OWN };
     return { ok: false, reason: `${explicit} is not a free opencode model. Free ones: ${free.slice(0, 10).join(', ') || 'none found'}` };
   }
 
   const freeIds = new Set(free);
   const models = listed.filter((id) => freeIds.has(id));
-  if (models.length === 0) return { ok: false, reason: 'none of the listed opencode models is free' };
+  if (models.length === 0) return { ok: false, reason: settled ? 'none of the listed opencode models is free' : LISTED_NONE_OF_ITS_OWN };
   return { ok: true, models };
 }
 

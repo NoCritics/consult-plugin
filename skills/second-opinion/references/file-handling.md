@@ -1,6 +1,6 @@
 # File handling for consult tool invocations
 
-Canonical rules for detecting and inlining files into prompts before calling any consult tool that takes a `prompt` (`ask_codex`, `ask_agy`, `ask_gemini`, `ask_local`, `consult_chat_start`/`consult_chat_send`, `council_vote`). The external models have no access to your filesystem; images go in the separate `images` argument. Whatever they need to see must travel inside the prompt string.
+Canonical rules for detecting and inlining files into prompts before calling any consult tool that takes a `prompt` (`ask_codex`, `ask_agy`, `ask_gemini`, `ask_local`, `consult_chat_start`/`consult_chat_send`, `council_vote`). Don't rely on the external model reading your files (a local model can't; Codex runs in a read-only sandbox by default, so it can read but not write; agy can also write in folders trusted in agy). Images go in the separate `images` argument. Whatever the model needs to see must travel inside the prompt string.
 
 ## Detection (apply BEFORE calling any consult MCP tool)
 

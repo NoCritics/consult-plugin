@@ -16,10 +16,10 @@ const DEFAULTS = {
 
 // The slice of a plugin's $ that loadConsultSettings uses. The test kit's own
 // $ is the engine's call-site form, so a unit taking a plugin's $ gets this.
-function pluginDollar(world: { cwd: string; env: Record<string, string>; files: Record<string, string> }): EngineInterface {
+function pluginDollar(world: { cwd: string; root?: string; env: Record<string, string>; files: Record<string, string> }): EngineInterface {
   const fake = {
     plugin: { name: 'consult', root: 'C:/plugin' },
-    session: { cwd: async () => world.cwd },
+    session: { cwd: async () => world.cwd, root: async () => world.root ?? world.cwd },
     env: { get: async (name: string) => world.env[name] },
     fs: {
       exists: async (path: string) => path in world.files,
@@ -180,7 +180,7 @@ describe('settings', () => {
     expect(callLimitMs('ask_local', { runner: 'ollama' }, settingsFrom({ local_runner: 'llama-swap' }), DEFAULTS)).toBe(1200000)
     expect(callLimitMs('ask_local', {}, settingsFrom({ local_timeout_ms: 120000 }), DEFAULTS)).toBe(120000)
     expect(callLimitMs('ask_local', { timeout_s: 90 }, settingsFrom({}), DEFAULTS)).toBe(90000)
-    expect(callLimitMs('council_vote', { participants: ['local'] }, settingsFrom({ timeout_ms: 180000 }), DEFAULTS)).toBe(2 * 1200000)
+    expect(callLimitMs('council_vote', { participants: ['local'] }, settingsFrom({ timeout_ms: 180000 }), DEFAULTS)).toBe(3 * 1200000)
   })
 
   test('callLimitMs: an invalid setting is ignored, as the server does', () => {
@@ -195,13 +195,13 @@ describe('settings', () => {
     expect(callLimitMs('consult_chat_start', { participant: 'gemini' }, settings, DEFAULTS)).toBe(180000)
   })
 
-  test('callLimitMs: council spans two rounds of its longest member', () => {
+  test('callLimitMs: council spans three rounds of its longest member: answers, judging, and the judges asked again', () => {
     const settings = settingsFrom({ timeout_ms: 180000 })
     const args = { participants: ['claude', 'codex', 'agy'] }
-    expect(callLimitMs('council_vote', args, settings, DEFAULTS)).toBe(2 * 600000)
-    expect(callLimitMs('council_vote', { participants: ['claude', 'agy'] }, settingsFrom({ council_timeout_ms: 100000 }), DEFAULTS)).toBe(2 * 100000)
-    expect(callLimitMs('council_vote', { timeout_s: 120 }, settings, DEFAULTS)).toBe(2 * 120000)
-    expect(callLimitMs('council_vote', {}, settings, DEFAULTS)).toBe(2 * 600000)
+    expect(callLimitMs('council_vote', args, settings, DEFAULTS)).toBe(3 * 600000)
+    expect(callLimitMs('council_vote', { participants: ['claude', 'agy'] }, settingsFrom({ council_timeout_ms: 100000 }), DEFAULTS)).toBe(3 * 100000)
+    expect(callLimitMs('council_vote', { timeout_s: 120 }, settings, DEFAULTS)).toBe(3 * 120000)
+    expect(callLimitMs('council_vote', {}, settings, DEFAULTS)).toBe(3 * 600000)
   })
 
   test('loadConsultSettings: project file wins, then global, then defaults', async () => {
@@ -222,6 +222,12 @@ describe('settings', () => {
     settings = await loadConsultSettings($)
     expect(settings.historySize).toBe(20)
     expect(settings.raw).toEqual({ history_size: 20 })
+  })
+
+  test("loadConsultSettings: the project is the session's root, as the server's is, not where a Bash cd went", async () => {
+    const files = { 'C:/proj/.claude/consult.local.md': '---\nhistory_size: 20\n---\n' }
+    const $ = pluginDollar({ cwd: 'C:/proj/sub', root: 'C:/proj', env: { USERPROFILE: 'C:/Users/me' }, files })
+    expect((await loadConsultSettings($)).historySize).toBe(20)
   })
 
   test('loadConsultSettings: unreadable defaults mean built-in defaults', async () => {

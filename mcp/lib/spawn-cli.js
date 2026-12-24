@@ -44,6 +44,8 @@ export function shellSafeArgs(args) {
 
 const DEFAULT_BUFFER_CAP = 8 * 1024 * 1024; // 8 MiB per stream
 const TAIL_BYTES = 2000;
+// How long a killed CLI has to hand over what it wrote before its pipes are dropped.
+const DRAIN_MS = 1000;
 
 class CliError extends Error {
   constructor(message, kind, extras = {}) {
@@ -142,6 +144,27 @@ export async function runCli({
 
   liveCliChildren.add(child);
 
+  let settle;
+  const closed = new Promise((resolve) => {
+    settle = resolve;
+    child.on('close', resolve);
+    child.on('error', (err) => { spawnErr = err; resolve(127); });
+  });
+
+  // Ends a call this side gave up on. The CLI may have exited while a process it
+  // started still holds its output; killTree can't reach that one and 'close'
+  // never comes, so the pipes are dropped and the call settles anyway. A normal
+  // exit is never cut short.
+  let dropTimer = null;
+  const stop = () => {
+    killTree(child, { group: true, evenIfExited: true });
+    dropTimer ??= setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      settle(child.exitCode);
+    }, DRAIN_MS);
+  };
+
   // EPIPE safety -- attach BEFORE the first write. If the child exits before
   // consuming stdin, the write triggers an error event; without a listener
   // Node bubbles it as an unhandled exception and kills the server.
@@ -156,23 +179,25 @@ export async function runCli({
     const current = which === 'stdout' ? stdout : stderr;
     if (current.length >= bufferCap) {
       bufferOverflow = true;
-      killTree(child, { group: true, evenIfExited: true });
+      stop();
       return;
     }
-    const text = chunk.toString('utf8');
-    if (which === 'stdout') stdout += text;
-    else stderr += text;
+    if (which === 'stdout') stdout += chunk;
+    else stderr += chunk;
   };
+  // Decoding by the stream keeps a character that two chunks split between them.
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   child.stdout.on('data', onChunk('stdout'));
   child.stderr.on('data', onChunk('stderr'));
 
   const timer = setTimeout(() => {
     timedOut = true;
-    killTree(child, { group: true, evenIfExited: true });
+    stop();
   }, timeout_ms);
   const onAbort = () => {
     cancelled = true;
-    killTree(child, { group: true, evenIfExited: true });
+    stop();
   };
   signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -181,12 +206,10 @@ export async function runCli({
   }
   try { child.stdin.end(); } catch (_) {}
 
-  const code = await new Promise((resolve) => {
-    child.on('close', resolve);
-    child.on('error', (err) => { spawnErr = err; resolve(127); });
-  });
+  const code = await closed;
   liveCliChildren.delete(child);
   clearTimeout(timer);
+  clearTimeout(dropTimer);
   signal?.removeEventListener('abort', onAbort);
 
   const latency_ms = Date.now() - started;

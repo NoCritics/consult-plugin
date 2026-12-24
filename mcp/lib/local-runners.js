@@ -1,6 +1,6 @@
 // Local runners: which kinds of local model server consult knows, how it
-// reads a runner's key from the environment, and (in later sections) how it
-// recognises a runner, reads llama-swap's inventory and switches runners.
+// reads a runner's key from the environment, recognises a runner, reads its
+// models, saves its settings, prepares a call and unloads it.
 // Ollama's own inventory rules stay in local-models.js.
 //
 // The runner code takes a runner's settings from its callers (see

@@ -4,7 +4,7 @@ import type { EngineInterface } from 'claude-code'
 import type { LocalRole, LocalSetupView, LocalShow } from '../../types'
 import { runPluginScript } from './run-script'
 import type { ScriptAnswer } from './run-script'
-import { INITIAL_LOCAL } from './state'
+import { INITIAL_BACKUP_MADE, INITIAL_LOCAL } from './state'
 
 // The Local models tab's work: hooks/scripts/setlocal.js (local_setup's own
 // code) shows the runners and a proposal, previews a change as a diff, saves
@@ -12,6 +12,7 @@ import { INITIAL_LOCAL } from './state'
 // Save runs after the diff was drawn.
 
 const localAtom = atom({ plugin: 'consult', key: 'local' } as const, INITIAL_LOCAL)
+const backupMadeAtom = atom({ plugin: 'consult', key: 'backupMade' } as const, INITIAL_BACKUP_MADE)
 
 export const LOCAL_RUNNERS = ['llama-swap', 'ollama', 'lmstudio', 'llama-server', 'openai']
 export const LOCAL_ROLES: LocalRole[] = ['default', 'fast', 'vision', 'vision_best', 'big']
@@ -27,7 +28,7 @@ const PREVIEW_DELAY_MS = 300
 // Runs setlocal.js with the project as an argument, from the plugin's folder
 // (as health.js is run): a node.exe planted in the project is not what runs.
 async function runSetlocal($: EngineInterface, args: string[], limitMs: number): Promise<ScriptAnswer> {
-  return runPluginScript($, 'setlocal.js', 'setup', () => $.session.cwd(), args, limitMs)
+  return runPluginScript($, 'setlocal.js', 'setup', () => $.session.root(), args, limitMs)
 }
 
 // The saved model for each role of the runner shown, or null.
@@ -102,12 +103,9 @@ export function previewArgs(view: LocalSetupView): Record<string, unknown> | nul
 // The line Claude reads (and the person sees as a toast) after a save. Claude
 // gets it as a user-role row with no frame around it, so it is fixed text:
 // nothing the runner supplied (a model name, a nickname value) is repeated.
-// Only a runner type from this list is named. The other parameters are kept so
-// callers do not change; the text no longer uses them.
-const KNOWN_RUNNERS = ['llama-swap', 'ollama', 'lmstudio', 'llama-server', 'openai']
-
-export function noteText(runner: string, _written: Record<string, unknown>, _inUse: string | null): string {
-  const named = KNOWN_RUNNERS.includes(runner) ? runner : 'a local runner'
+// Only a runner type from LOCAL_RUNNERS is named.
+export function noteText(runner: string): string {
+  const named = LOCAL_RUNNERS.includes(runner) ? runner : 'a local runner'
   return `consult: local model settings were changed in the /consult pane (${named}). Call local_status to see the current models.`
 }
 
@@ -233,17 +231,17 @@ export async function saveLocal($: EngineInterface, unload: boolean): Promise<vo
   if (saveBlocked(view) || args === null || view.runner === null) return
   const runner = view.runner
   await update($, localAtom, current => ({ ...current, saving: true }))
-  // Each save is a new setlocal.js: after this session's first, the .bak
-  // that holds the file from before it is kept.
-  const sent = view.backedUp ? { ...args, keep_backup: true } : args
+  // Each save is a new setlocal.js: once this session made a .bak, which holds
+  // the file from before it, it is kept.
+  const sent = (await read($, backupMadeAtom)) ? { ...args, keep_backup: true } : args
   const answer = await runSetlocal($, ['save', JSON.stringify(sent)], SAVE_LIMIT_MS)
   if ('error' in answer) {
     await update($, localAtom, current => ({ ...current, saving: false, error: answer.error }))
     return
   }
-  await update($, localAtom, current => ({ ...current, saving: false, backedUp: true }))
-  const saved = answer.json.saved as { path?: string; written?: Record<string, unknown> } | undefined
-  const text = noteText(runner, saved?.written ?? {}, view.shown?.in_use ?? null)
+  if (answer.json.backup_made === true) await update($, backupMadeAtom, () => true)
+  await update($, localAtom, current => ({ ...current, saving: false }))
+  const text = noteText(runner)
   try {
     await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
   } catch {
@@ -257,7 +255,8 @@ export async function saveLocal($: EngineInterface, unload: boolean): Promise<vo
     }
   }
   await refreshLocal($, runner)
-  await update($, localAtom, current => ({ ...current, savedMessage: 'Saved · old copy kept as consult.local.md.bak' }))
+  const savedMessage = (await read($, backupMadeAtom)) ? 'Saved · old copy kept as consult.local.md.bak' : 'Saved'
+  await update($, localAtom, current => ({ ...current, savedMessage }))
 }
 
 // The tab opened: read the runners the first time.

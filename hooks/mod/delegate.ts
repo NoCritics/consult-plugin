@@ -8,8 +8,8 @@ import { parseObject, shortToolName, textOf } from './outcome'
 import type { Ran } from './outcome'
 import { INITIAL_DELEGATE } from './state'
 
-// Watching the tasks consult delegated to Codex, agy and local models: reads
-// the data folder's index.json on a clock, wakes Claude (a prompt, and a
+// Watching the tasks consult delegated to Codex, agy, opencode and local models:
+// reads the data folder's index.json on a clock, wakes Claude (a prompt, and a
 // notification) when a task it owns changes to a state that needs it, and
 // settles who owns what between sessions.
 //
@@ -51,7 +51,7 @@ const TASK_ID_PATTERN = /^[0-9a-f]{6}$/
 // store. A worker that is not fenced can rewrite its state.json, so a title, a model name, a stop
 // reason or a file name it wrote must not reach Claude as if the user had typed it. The tab, drawn
 // for the person only, and the toast may show the titles.
-const WORKER_WORDS: Record<string, string> = { codex: 'Codex', agy: 'agy', local: 'local' }
+const WORKER_WORDS: Record<string, string> = { codex: 'Codex', agy: 'agy', local: 'local', opencode: 'opencode' }
 const STOP_REASONS = ['time-limit', 'watchdog', 'session-closed', 'supervisor-stopped', 'supervisor-died']
 
 type TaskRow = {
@@ -74,10 +74,10 @@ type TaskRow = {
   endedAt: number | null
   // The task's own limit, null in a row from before the field.
   timeLimitMs: number | null
-  // 'full' (Codex) or 'none' (agy, local) when the task runs with its fence lifted; null for any other value or none.
+  // 'full' (Codex) or 'none' (agy, local, opencode) when the task runs with its fence lifted; null for any other value or none.
   fence: 'full' | 'none' | null
-  // Files a read-only task changed anyway (agy cannot be fenced); empty when none. Only the count reaches
-  // a notice: the names come from a worker that is not fenced, and a notice is submitted with the user's authority.
+  // Files a read-only task changed by its own write or edit steps (a lifted fence allows it); empty when none. Only
+  // the count reaches a notice: the names come from a worker that may not be fenced, and a notice is submitted with the user's authority.
   editedFiles: string[]
 }
 
@@ -223,23 +223,52 @@ type ScanFacts = {
   isWindows: boolean
   // instance -> whether its heartbeat is fresh, read at most once a tick
   beats: Map<string, boolean>
+  // the sessions any fresh heartbeat names, found on the first need of a tick
+  liveSessions: Set<string> | null
 }
 
-// A server writes { pid, at } to servers/<instance>.json every few seconds.
-async function ownerIsLive($: EngineInterface, facts: ScanFacts, row: TaskRow): Promise<boolean> {
+// A server writes { pid, at, session } to servers/<instance>.json every few seconds.
+async function freshBeat($: EngineInterface, facts: ScanFacts, file: string): Promise<Record<string, unknown> | null> {
+  try {
+    const beat = parseObject(await $.fs.read(`${facts.home}/servers/${file}`))
+    return beat !== null && typeof beat.at === 'number' && facts.now - beat.at <= HEARTBEAT_MAX_AGE_MS ? beat : null
+  } catch {
+    return null
+  }
+}
+
+// Whether the server that ran the task is still beating.
+async function instanceIsLive($: EngineInterface, facts: ScanFacts, row: TaskRow): Promise<boolean> {
   const instance = row.ownerInstance
   if (instance === null || !INSTANCE_PATTERN.test(instance)) return false
   const known = facts.beats.get(instance)
   if (known !== undefined) return known
-  let isFresh = false
-  try {
-    const beat = parseObject(await $.fs.read(`${facts.home}/servers/${instance}.json`))
-    isFresh = beat !== null && typeof beat.at === 'number' && facts.now - beat.at <= HEARTBEAT_MAX_AGE_MS
-  } catch {
-    isFresh = false
-  }
+  const isFresh = (await freshBeat($, facts, `${instance}.json`)) !== null
   facts.beats.set(instance, isFresh)
   return isFresh
+}
+
+async function liveSessions($: EngineInterface, facts: ScanFacts): Promise<Set<string>> {
+  if (facts.liveSessions !== null) return facts.liveSessions
+  const sessions = new Set<string>()
+  try {
+    for (const entry of await $.fs.list(`${facts.home}/servers`)) {
+      if (!entry.name.endsWith('.json')) continue
+      const beat = await freshBeat($, facts, entry.name)
+      if (typeof beat?.session === 'string') sessions.add(beat.session)
+    }
+  } catch {
+    // no servers folder: no live sessions
+  }
+  facts.liveSessions = sessions
+  return sessions
+}
+
+// As the server (delegate-supervisor.js): the owner is live while its server beats, or any
+// server beats for its session (after a /mcp reconnect the row still names the old server).
+async function ownerIsLive($: EngineInterface, facts: ScanFacts, row: TaskRow): Promise<boolean> {
+  if (await instanceIsLive($, facts, row)) return true
+  return row.ownerSession !== null && (await liveSessions($, facts)).has(row.ownerSession)
 }
 
 // The session a claim names, or null when there is none or it is void.
@@ -516,7 +545,7 @@ async function scan($: EngineInterface, now: number): Promise<void> {
   if (isWindowsFound === null) isWindowsFound = (await platformOf($)) === 'windows'
   const isWindows = isWindowsFound
   // The session id is read every tick: a /clear gives the process a new one.
-  const facts: ScanFacts = { home, now, sessionId: await $.session.id(), isWindows, beats: new Map() }
+  const facts: ScanFacts = { home, now, sessionId: await $.session.id(), isWindows, beats: new Map(), liveSessions: null }
   // The root, not the cwd: a Bash cd moves the cwd, never the project.
   if (sessionProjectFound === null) sessionProjectFound = projectKey(await $.session.root(), isWindows)
   const sessionProject = sessionProjectFound
@@ -579,7 +608,8 @@ async function scan($: EngineInterface, now: number): Promise<void> {
     }
     const known = notified ?? []
 
-    if (isSweep && AWAY_STATES.includes(row.state) && (isOrphan || !(await ownerIsLive($, facts, row)))) {
+    // The away list asks only of the server: a resumed session's new server names the old id too.
+    if (isSweep && AWAY_STATES.includes(row.state) && (isOrphan || !(await instanceIsLive($, facts, row)))) {
       if (!known.includes(keyOf(row))) awayRows.push(row)
       continue
     }

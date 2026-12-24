@@ -4,7 +4,7 @@ import type { EngineInterface } from 'claude-code'
 import type { DelegateConfirm, DelegateEdits, DelegatedView, DelegateShow, DelegateTaskRow } from '../../types'
 import { runPluginScript } from './run-script'
 import type { ScriptAnswer } from './run-script'
-import { INITIAL_DELEGATED, INITIAL_PANE, PANE_ID } from './state'
+import { INITIAL_BACKUP_MADE, INITIAL_DELEGATED, INITIAL_PANE, PANE_ID } from './state'
 
 // The Delegated tab's work: hooks/scripts/delegate.js (the delegate tools' own
 // code) shows the tasks, cancels, clears, stops all and saves the settings.
@@ -14,6 +14,7 @@ import { INITIAL_DELEGATED, INITIAL_PANE, PANE_ID } from './state'
 
 const delegatedAtom = atom({ plugin: 'consult', key: 'delegated' } as const, INITIAL_DELEGATED)
 const paneAtom = atom({ plugin: 'consult', key: 'pane' } as const, INITIAL_PANE)
+const backupMadeAtom = atom({ plugin: 'consult', key: 'backupMade' } as const, INITIAL_BACKUP_MADE)
 
 export const TABLE_ROWS = ['code', 'research_review', 'private'] as const
 const ACTIVE_STATES = ['queued', 'running']
@@ -46,7 +47,7 @@ export function buttonFor(row: DelegateTaskRow): RowButton | null {
   // edits in the project already, and a read-only task only holds an answer: for those only
   // a record goes, so the button is Clear; a copy's unmerged work is thrown away with Discard.
   if (row.clear_kind === 'now' || row.clear_kind === 'confirm-unread' || row.clear_kind === 'confirm-in-place') return 'clear'
-  if (row.clear_kind === 'confirm-discard' || row.clear_kind === 'confirm-conflict') return 'discard'
+  if (row.clear_kind === 'confirm-discard' || row.clear_kind === 'confirm-conflict' || row.clear_kind === 'confirm-partly-merged') return 'discard'
   return null
 }
 
@@ -54,13 +55,20 @@ export function buttonFor(row: DelegateTaskRow): RowButton | null {
 // and Clear of an unmerged in-place task removes only its record; Clear of a
 // read-only answer Claude has not read throws the answer away. All send
 // clear with discard true once the person says Yes. Any other Clear sends at once.
-export function confirmKindFor(row: DelegateTaskRow): 'discard' | 'conflict' | 'clear' | 'unread' | null {
+export function confirmKindFor(row: DelegateTaskRow): 'discard' | 'conflict' | 'partly' | 'clear' | 'unread' | null {
   // A conflict's clean files and markers are in the project already: only the copy and its branch go.
   if (row.clear_kind === 'confirm-conflict') return 'conflict'
+  // An earlier merge took files from the copy: those stay, only the rest is thrown away.
+  if (row.clear_kind === 'confirm-partly-merged') return 'partly'
   if (row.clear_kind === 'confirm-discard') return 'discard'
   if (row.clear_kind === 'confirm-unread') return 'unread'
   if (row.clear_kind === 'confirm-in-place') return 'clear'
   return null
+}
+
+// Whether an ended task has files that a merge could not apply and a later one can: it is not finished.
+function hasFilesLeft(row: DelegateTaskRow): boolean {
+  return !ACTIVE_STATES.includes(row.state) && (row.files_left ?? 0) > 0
 }
 
 // The long label carries the tail a docked row has no room for (what a queued task
@@ -68,6 +76,11 @@ export function confirmKindFor(row: DelegateTaskRow): 'discard' | 'conflict' | '
 export function stateLabel(row: DelegateTaskRow, isLong = true): string {
   if (row.state === 'running') return 'running'
   if (row.state === 'queued') return row.queue_model === null || !isLong ? 'queued' : `queued · waits for ${row.queue_model}`
+  if (hasFilesLeft(row)) {
+    const label = `${row.state} · ${row.files_left} left`
+    const tail = row.state === 'conflict' ? row.first_conflict : row.state === 'stopped' ? row.stop_reason : null
+    return tail === null || !isLong ? label : `${label} · ${tail}`
+  }
   if (row.state === 'done') return row.mode === 'read' ? 'done · read only' : 'done'
   if (row.state === 'merged') {
     if (row.merged_files === null) return 'merged'
@@ -96,6 +109,7 @@ export function busyText(doing: 'cancel' | 'clear'): string {
 export function markOf(row: DelegateTaskRow): { mark: string; color: string } {
   if (row.state === 'running') return { mark: '●', color: 'suggestion' }
   if (row.state === 'queued') return { mark: '…', color: 'inactive' }
+  if ((row.state === 'done' || row.state === 'merged') && hasFilesLeft(row)) return { mark: '!', color: 'warning' }
   if (row.state === 'done' || row.state === 'merged') return { mark: '✓', color: 'success' }
   if (row.state === 'stopped' || row.state === 'cancelled') return { mark: '■', color: 'inactive' }
   if (row.state === 'failed') return { mark: '!', color: 'error' }
@@ -171,7 +185,7 @@ export function localAtOnceSummary(settings: DelegateShow['settings']): string {
 }
 
 // Minutes from '90', '90m', '3h' or '1.5h'; null for anything else.
-export function parseTimeLimit(text: string): number | null {
+function parseTimeLimit(text: string): number | null {
   const match = /^\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)?\s*$/i.exec(text)
   if (match === null) return null
   const amount = Number(match[1])
@@ -180,15 +194,15 @@ export function parseTimeLimit(text: string): number | null {
 }
 
 // 'auto' or a whole number; null for anything else.
-export function parseLocalAtOnce(text: string): 'auto' | number | null {
+function parseLocalAtOnce(text: string): 'auto' | number | null {
   const trimmed = text.trim().toLowerCase()
   if (trimmed === 'auto') return 'auto'
   if (/^\d+$/.test(trimmed)) return Number(trimmed)
   return null
 }
 
-export const FENCE_WORKERS = ['codex', 'agy', 'local', 'opencode'] as const
-export type FenceWorker = (typeof FENCE_WORKERS)[number]
+const FENCE_WORKERS = ['codex', 'agy', 'local', 'opencode'] as const
+type FenceWorker = (typeof FENCE_WORKERS)[number]
 
 // The fences of a shown settings object. A `shown` kept from before 0.16.0 (the
 // atom survives a plugin update in a live session) has none: it reads as the
@@ -224,7 +238,7 @@ export function fenceChosen(view: DelegatedView, worker: FenceWorker): string {
 const CODEX_LIFT_WARNING =
   "Full access: Codex can read, change or delete any file you can, and run any command, without asking. Changes outside the project don't go through the copy and can't be undone."
 const AGY_LIFT_WARNING =
-  "Anywhere: agy may change files in every folder your agy settings trust (today: your home folder), without asking. Changes outside the project don't go through the copy and can't be undone."
+  "Anywhere: agy may change files in every folder your agy settings trust, without asking. Changes outside the project don't go through the copy and can't be undone."
 const OPENCODE_LIFT_WARNING =
   "Anywhere: opencode is not fenced: it runs without the sandbox and can change any file you can, without asking. Changes outside the project don't go through the copy and can't be undone."
 const LOCAL_LIFT_WARNING =
@@ -256,7 +270,7 @@ export function liftWarning(view: DelegatedView): string | null {
 
 // What a Save sends: only the settings that differ from the shown ones, in the
 // script's own shape. `problem` says what typed text could not be read.
-export function changesOf(view: DelegatedView): { changes: Record<string, unknown>; problem: string | null } {
+function changesOf(view: DelegatedView): { changes: Record<string, unknown>; problem: string | null } {
   const changes: Record<string, unknown> = {}
   if (view.shown === null) return { changes, problem: null }
   const settings = view.shown.settings
@@ -490,22 +504,22 @@ export async function saveSettings($: EngineInterface): Promise<void> {
     return
   }
   if (Object.keys(changes).length === 0) return
-  // The first save of a session that wrote the global file made the .bak; the
-  // saves after it keep that one.
-  const sent = view.globalWritten ? { ...changes, keep_backup: true } : changes
+  // The first .bak of a session holds the file from before it: later saves keep it.
+  const sent = (await read($, backupMadeAtom)) ? { ...changes, keep_backup: true } : changes
   await update($, delegatedAtom, (current): DelegatedView => ({ ...current, saving: true, error: null, savedMessage: null }))
   const answer = await runDelegate($, ['save', JSON.stringify(sent)])
   if ('error' in answer) {
     await update($, delegatedAtom, (current): DelegatedView => ({ ...current, saving: false, error: answer.error }))
     return
   }
-  const isGlobalWritten = answer.json.global_written === true
-  await update($, delegatedAtom, (current): DelegatedView => ({
-    ...current,
-    saving: false,
-    edits: {},
-    globalWritten: current.globalWritten || isGlobalWritten,
-    savedMessage: '✓ Saved',
-  }))
+  if (answer.json.backup_made === true) await update($, backupMadeAtom, () => true)
+  await update($, delegatedAtom, (current): DelegatedView => {
+    // A field changed while the save ran keeps its edit; only what was sent as it is now goes.
+    const edits: DelegateEdits = {}
+    for (const field of Object.keys(current.edits) as (keyof DelegateEdits)[]) {
+      if (current.edits[field] !== view.edits[field]) edits[field] = current.edits[field]
+    }
+    return { ...current, saving: false, edits, savedMessage: '✓ Saved' }
+  })
   await refreshDelegated($)
 }

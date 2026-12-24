@@ -103,7 +103,7 @@ async function runHealthScript($: EngineInterface, services: ServiceName[]): Pro
     // refuses at session start and default mode would ask the person about.
     // Started in the plugin's folder with the project as an argument: in the
     // project's folder, a node.exe planted there could be what runs.
-    const ran = $.process.run(['node', `${$.plugin.root}/hooks/scripts/health.js`, await $.session.cwd(), ...services], {
+    const ran = $.process.run(['node', `${$.plugin.root}/hooks/scripts/health.js`, await $.session.root(), ...services], {
       cwd: $.plugin.root,
       timeoutMs: CHECK_LIMIT_MS,
     })

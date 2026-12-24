@@ -3,6 +3,7 @@
 # node_modules only builds vendor/ and runs the tests; the server never loads it.
 *-test.js
 test-helpers.js
+run-tests.js
 *.mcpb
 build-vendor.js
 node_modules/

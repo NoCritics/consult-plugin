@@ -6,7 +6,7 @@ import { ANSWER_CAP, PROMPT_CAP, appendHistory, capText, toHistoryEntry } from '
 import { announceFinish } from './notify'
 import { TRACKED_TOOLS, backgroundTaskId, brokenService, interpretResult, parseTaskNotifications, providerOf, shortToolName } from './outcome'
 import type { Outcome, Ran } from './outcome'
-import { callLimitMs, loadConsultSettings } from './settings'
+import { callLimitMs, loadConsultSettings, runnerInUse } from './settings'
 import { markBroken, markHealthy } from './health'
 import type { ConsultSettings } from './settings'
 import { firstParagraphSummary, haikuSummary } from './summary'
@@ -15,7 +15,7 @@ import { firstParagraphSummary, haikuSummary } from './summary'
 // race against its Cancel button, and the finished record, history entry,
 // toast and push. What Claude receives is never changed, except on Cancel.
 
-export const CANCEL_DENY = 'Cancelled by the user from the consult band.'
+const CANCEL_DENY = 'Cancelled by the user from the consult band.'
 
 export const callsAtom = atom({ plugin: 'consult', key: 'calls' } as const, [] as CallRecord[])
 const finishedAtom = atom({ plugin: 'consult', key: 'finished' } as const, [] as string[])
@@ -126,7 +126,7 @@ async function afterFinish($: EngineInterface, record: CallRecord, outcome: Outc
   }
   await queueHistory(() => appendHistory($, toHistoryEntry(record, sessionId), settings.historySize))
   await announceFinish($, record, settings)
-  if (outcome !== null) {
+  if (outcome !== null && record.otherRunner !== true) {
     try {
       await noteHealth($, record.provider, outcome)
     } catch {
@@ -296,6 +296,8 @@ export function registerCalls(on: On): void {
       council: null,
       turnStartedAt,
       taskId: null,
+      // A one-off runner's answer says nothing of the one in use, whose health is shown.
+      ...(tool === 'ask_local' && textArg(args, 'runner') !== null && textArg(args, 'runner') !== runnerInUse(settings) ? { otherRunner: true as const } : {}),
     }
     await update($, callsAtom, list => [...list.filter(one => one.id !== record.id), record])
     ensureTicker($)

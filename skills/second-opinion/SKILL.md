@@ -24,7 +24,7 @@ opencode (free cloud models) is a delegate worker only; there is no ask tool for
 - User names "Codex", "GPT", "OpenAI", "o3", "gpt-5" to ask a question or get an answer -> `mcp__plugin_consult_consult__ask_codex`. If the request is for an image, use `codex_generate_image` (see the image lines below) instead.
 - User names "Gemini", "Google", "Antigravity", "agy" for a question -> `mcp__plugin_consult_consult__ask_agy`. This is the DEFAULT Google-side provider.
   - Only use `mcp__plugin_consult_consult__ask_gemini` when the user explicitly names the **legacy gemini CLI** and clearly means it. Google withdrew its free tier for individual accounts, so it fails with an ineligible-tier error unless they have a paid `GEMINI_API_KEY`. If they said "gemini" generically, use `ask_agy` and mention you used Antigravity.
-  - `agy` also fronts non-Google models (Claude Sonnet/Opus, GPT-OSS). Call `mcp__plugin_consult_consult__agy_status` to list what is reachable rather than guessing model ids.
+  - `agy` also fronts non-Google models (Claude Sonnet/Opus). Call `mcp__plugin_consult_consult__agy_status` to list what is reachable rather than guessing model ids.
 - User names "local", "locally", "offline", "private", "llama-swap", "ollama", "LM Studio", "llama.cpp", "vLLM", or a local model name ("qwen", "llama", "mistral", "gemma") for a question -> `mcp__plugin_consult_consult__ask_local`. Free — the model runs on this machine with no API tokens; Claude (a cloud model) still writes the prompt and reads the answer.
 - User names a local nickname ("ask local fast", "the big local model") -> `ask_local` with `model` set to it (`fast`, `vision`, `vision-best`, `big`); a fragment of a model name ("distill", "27b") works when it matches one model.
 - User asks to set up, pick or rename their local models, or to switch local runner ("use ollama", "back to llama-swap") -> `/consult:setlocal` (with the runner name to switch; the `local_setup` tool; save only what the user confirms).
@@ -55,7 +55,7 @@ Pass exactly what the user wants asked. If the user said "ask codex about X", th
 
 ### File detection and inlining (default behavior, always on)
 
-External CLIs have NO access to your filesystem - they only see the prompt string. Before calling an ask tool, a chat tool or `council_vote` (delegate workers read files themselves), scan the user's request for file references and inline them automatically.
+Give the other model what it needs in the prompt and don't rely on it reading your files. (Codex runs in a read-only sandbox by default, so it can read files but not write; agy can also write in folders trusted in agy; a local model sees only the prompt.) Before calling an ask tool, a chat tool or `council_vote` (delegate workers read files themselves), scan the user's request for file references and inline them automatically.
 
 **Detect:**
 - Explicit paths in the request (e.g. `src/utils.py`, `./foo.js`, `C:\path\file.ext`, paths with line ranges like `src/api.py:50-80` or `src/api.py#L50-L80`).

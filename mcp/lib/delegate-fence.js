@@ -24,6 +24,9 @@ const REQUIRED_CHECKS = {
   networkOff: ['cwdWritable', 'homeRefused', 'internetRefused', 'loopbackOpen', 'childHomeRefused'],
   networkOn: ['cwdWritable', 'homeRefused', 'childHomeRefused']
 };
+// The checks that are false only when something got out of the sandbox. The others (cwdWritable, loopbackOpen)
+// are false when the sandbox refused what it should allow.
+const ESCAPE_CHECKS = ['homeRefused', 'internetRefused', 'childHomeRefused'];
 const NETWORK_ON_KEY_SUFFIX = '|network';
 const NETWORK_ON_ARGS = ['-c', 'sandbox_workspace_write.network_access=true'];
 // A check the probe could not decide (null): what `failed` says. Not a verdict, so not cached.
@@ -350,7 +353,11 @@ async function runProbe(codexPath, run, network) {
       const firstLine = (finished.stderr.trim().split(/\r?\n/)[0] || 'the probe printed nothing').slice(0, 200);
       return { inconclusive: 'the sandbox could not start the check: ' + firstLine };
     }
-    for (const name of REQUIRED_CHECKS[network ? 'networkOn' : 'networkOff']) {
+    const required = REQUIRED_CHECKS[network ? 'networkOn' : 'networkOff'];
+    // An escape is looked for first: it is the verdict even when an earlier check failed or was unclear.
+    const escape = required.find((name) => ESCAPE_CHECKS.includes(name) && probe[name] === false);
+    if (escape !== undefined) return { ok: false, failed: escape, escaped: true };
+    for (const name of required) {
       // null: the probe could not tell (offline, a failed lookup, a home write that failed some
       // other way than a refusal). Not a verdict.
       if (probe[name] === null) return { inconclusive: INCONCLUSIVE_NAMES[name] };
@@ -388,7 +395,8 @@ async function codexVersionByRun(codexPath, run) {
 const checksInProgress = new Map();
 
 // { ok, failed, cached }. `failed` names the first probe check that did not
-// hold. A timeout, a probe that never ran, and a check the probe could not decide
+// hold, an escape before a refusal. An escape fails at once; a wrong refusal is a failure when the run
+// after it fails too. A timeout, a probe that never ran, and a check the probe could not decide
 // (offline internet, a home write that failed some other way) are
 // { ok: false, cached: false } with a reason in `failed`, and are not cached. A
 // cache that cannot be written still returns the verdict, with cached: false.
@@ -402,7 +410,11 @@ export async function sandboxCheck({ codexPath, run = defaultRun, now = Date.now
 
   if (!checksInProgress.has(key)) {
     const started = (async () => {
-      const outcome = await runProbe(codexPath, run, network);
+      let outcome = await runProbe(codexPath, run, network);
+      // The sandbox can wrongly refuse once on a busy PC and allow it right after (measured: cwdWritable,
+      // Codex 0.179), and a failure is trusted for an hour. So such a failure is run again, and the second run
+      // stands. An escape is never run again: a later pass does not undo that something got out.
+      if (outcome.ok === false && !outcome.escaped) outcome = await runProbe(codexPath, run, network);
       if (outcome.timedOut) return { ok: false, failed: 'the check took over 60 s', cached: false };
       if (outcome.inconclusive) return { ok: false, failed: outcome.inconclusive, cached: false };
       try {

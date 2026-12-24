@@ -151,6 +151,27 @@ describe('delegate watcher', () => {
     expect(w.seen.submitted).toEqual([])
   })
 
+  // After a /mcp reconnect the row still names the old server, but the owner session has a new one.
+  test("a task whose owner session has another live server is still that session's", async ($, on) => {
+    const w = fresh(on)
+    beatInstance(w, 'inst-3', w.clock.now(), 'session-2')
+    const theirs = { owner_instance: 'inst-gone', owner_session: 'session-2' }
+    await begin($, w, [delegateRow({ ...theirs, state: 'done', ended_at: 1_012_000 })])
+    await w.clock.advance(5000)
+    expect(w.seen.submitted).toEqual([])
+    expect(watch(w).owned).toEqual([])
+  })
+
+  // The away list asks only whether the server that ran the task is gone: this session's own
+  // new server names the session too.
+  test('a resumed session still lists what ended while it was away', async ($, on) => {
+    const w = fresh(on)
+    beatInstance(w, 'inst-new', w.clock.now(), 'session-1')
+    await begin($, w, [delegateRow({ owner_instance: 'inst-gone', state: 'done' })])
+    expect(w.seen.submitted.length).toBe(1)
+    expect(w.seen.submitted[0]).toContain('while you were away')
+  })
+
   // /clear: the process goes on under a new session id; session.end names the old one.
   async function clearTo(w: World, $: Engine, options: WorldOptions, newId: string): Promise<void> {
     await $.session.end({ reason: 'clear', sessionId: options.sessionId ?? 'session-1', resume: { id: options.sessionId ?? 'session-1' } } as never)
@@ -545,6 +566,16 @@ describe('delegate watcher', () => {
     await w.clock.advance(60000)
     expect(w.seen.submitted).toEqual([])
     expect(w.seen.notifies).toEqual([])
+  })
+
+  test('an opencode task wakes Claude when it ends, as the other workers\' tasks do', async ($, on) => {
+    const w = fresh(on)
+    await begin($, w, [delegateRow({ worker: 'opencode' })])
+    await own($, ID)
+    setDelegateIndex(w, [delegateRow({ worker: 'opencode', state: 'done', ended_at: 1_012_000 })])
+    await w.clock.advance(5000)
+    expect(w.seen.submitted).toEqual([`consult: opencode finished task ${ID}. Review it with delegate_result and merge it with delegate_merge.`])
+    expect(w.seen.notifies).toEqual([`consult: opencode finished "About page" (task ${ID}).`])
   })
 
   test('a local task that waited over 30 min is reported once, and its finish later still is', async ($, on) => {

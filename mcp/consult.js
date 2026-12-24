@@ -60,7 +60,7 @@ const DELEGATE_ENABLED = process.env.CONSULT_DELEGATE !== 'off';
 // lets Claude go straight to the right tool instead of searching blind.
 // Claude Code truncates them at 2,048 chars -- most important first.
 const SERVER_INSTRUCTIONS = [
-  'consult reaches OTHER AI models through their CLIs: Codex (OpenAI), agy/Antigravity (Google; also Claude, GPT-OSS), local models (llama-swap, Ollama, LM Studio, llama-server), legacy Gemini CLI.',
+  'consult reaches OTHER AI models through their CLIs: Codex (OpenAI), agy/Antigravity (Google; also Claude), local models (llama-swap, Ollama, LM Studio, llama-server), legacy Gemini CLI.',
   'Use it when the user names one of them, wants a second opinion, another model\'s view, a council vote, or an image from agy or GPT.',
   'Tools: ask_codex, ask_agy, ask_local, ask_gemini (one prompt, one reply; images except ask_gemini); agy_generate_image, codex_generate_image; consult_chat_start, consult_chat_send, consult_chat_end (multi-turn); council_vote (models answer and rank each other); agy_status, local_status, codex_login_status, codex_login_start, gemini_auth_status (diagnostics); local_setup (when asked), local_unload (once the user agrees).',
   ...(DELEGATE_ENABLED ? [`${ASK_OR_DELEGATE_RULE} Delegate tools: delegate (also opencode: free cloud models), delegate_status, delegate_list, delegate_result, delegate_merge, delegate_send, delegate_cancel, delegate_wait.`] : []),
@@ -97,8 +97,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'The prompt to send to Codex.' },
-        model: { type: 'string', description: 'Optional model override (e.g. "gpt-6.1-sol", "gpt-6-astra"). Omit to use the Codex CLI default (config.toml). Note: on a ChatGPT-account login the "-codex" model variants are rejected.' },
-        reasoning_effort: { type: 'string', enum: [...REASONING_EFFORTS], description: 'Optional reasoning effort. Model-dependent: gpt-6.1-sol and gpt-6-astra take low..max and ultra, no current model takes minimal, and codex rejects an unsupported level with a clear error.' },
+        model: { type: 'string', description: 'Optional model override (e.g. "gpt-6.3-astra", "gpt-6.1-sol"). Omit to use the Codex CLI default (config.toml). Note: on a ChatGPT-account login the "-codex" model variants are rejected.' },
+        reasoning_effort: { type: 'string', enum: [...REASONING_EFFORTS], description: 'Optional reasoning effort. Model-dependent: gpt-6.3-astra and gpt-6.1-sol take low..max and ultra, no current model takes minimal, and codex rejects an unsupported level with a clear error.' },
         images: { type: 'array', items: { type: 'string' }, description: 'Optional list of image file paths to attach (absolute paths, or relative to the session cwd). PNG, JPEG, GIF, WebP - validated by file signature, not extension. Use for screenshots, diagrams, UI mockups, error dialogs, or any question that needs the model to SEE something. Codex reads them natively.' },
         run_hooks: { type: 'boolean', description: "Codex only. Run the user's own codex hooks (~/.codex/hooks.json) on this call. Default: the `codex_hooks` setting, which is false - consult passes --disable hooks, because hooks are written for interactive sessions and a Stop hook can make codex keep working after its answer is done. Set true only when the user asks for their hooks to run (e.g. they want a hook-driven review pass); the result reports `hooks_ran`." },
         timeout_s: TIMEOUT_S_PROP
@@ -112,7 +112,7 @@ const TOOLS = [
       'Send a prompt to the Antigravity CLI (Google) headless and return the model\'s clean text response. ' +
       'This is the DEFAULT Google-side provider - prefer it over ask_gemini, which no longer works on individual accounts. ' +
       'Use for a second opinion, a review of pasted code, or a question you want a Gemini-family model to answer. ' +
-      'Also fronts non-Google models (Claude Sonnet/Opus, GPT-OSS) - call `agy_status` to list what this account can reach. ' +
+      'Also fronts non-Google models (Claude Sonnet/Opus) - call `agy_status` to list what this account can reach. ' +
       'Ask QUESTIONS only. consult prepends an answer-in-text-only instruction and disables slash-command expansion, but it cannot make agy read-only: headless agy auto-denies shell commands everywhere, yet it WILL create/edit files inside directories the user has marked trusted in agy itself (settings.json trustedWorkspaces - often their whole home dir). ' +
       'Never phrase a prompt as "fix/change/write the file". Results carry a `denied_actions` field when agy was refused a tool, and consult raises a clear error on an empty or partial (timed-out) response. `agy_status` reports the current write posture.',
     inputSchema: {
@@ -546,7 +546,7 @@ function chatStartArgs(participant, args, settings, callTimeoutMs) {
 
 function chatSendArgs(participant, args, settings, callTimeoutMs) {
   if (participant === 'codex') {
-    return { session_id: args.session_id, prompt: args.prompt, run_hooks: codexRunHooks(args.run_hooks, settings), timeout_ms: callTimeoutMs ?? codexTimeoutMs(settings) };
+    return { session_id: args.session_id, prompt: args.prompt, sandbox: settings.codex_sandbox, run_hooks: codexRunHooks(args.run_hooks, settings), timeout_ms: callTimeoutMs ?? codexTimeoutMs(settings) };
   }
   if (participant === 'agy') {
     return {
@@ -822,7 +822,8 @@ async function callTool(req, extra) {
       const info = await codexLoginStart();
       return asText({
         url: info.url,
-        instructions: 'Open the URL above in a browser and complete authentication. Then call `codex_login_status` to confirm. The codex login process is running in the background.',
+        ...(info.user_code ? { user_code: info.user_code } : {}),
+        instructions: 'Open the URL above in a browser and complete authentication' + (info.user_code ? ', entering the one-time code in `user_code` when asked' : '') + '. Then call `codex_login_status` to confirm. The codex login process is running in the background.',
         // Raw CLI output crosses the same trust boundary as every other
         // surfaced stderr -- scrub it. The device-flow URL itself survives
         // (it matches no secret pattern) so the instructions stay actionable.

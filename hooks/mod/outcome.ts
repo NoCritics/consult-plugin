@@ -211,7 +211,7 @@ export function parseTaskNotifications(text: string): TaskNotification[] {
 
 // One task notification's text: <task-notification> with <task-id>,
 // <status> and the task's result between <result> lines. null for any other.
-export function parseTaskNotification(text: string): TaskNotification | null {
+function parseTaskNotification(text: string): TaskNotification | null {
   if (!text.trimStart().startsWith('<task-notification>')) return null
   const taskId = /<task-id>([^<]*)<\/task-id>/.exec(text)
   const status = /<status>([^<]*)<\/status>/.exec(text)

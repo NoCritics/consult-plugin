@@ -47,7 +47,7 @@ import {
 import { loadImages, detectImageType, readDimensions } from './image.js';
 
 // What agy accepts. Each model supports a subset, and agy rejects the rest.
-export const AGY_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+export const AGY_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 // Prepended to every agy prompt. Not enforcement -- it steers a model that has
 // write tools toward answering in text, the only thing consult wants from it.
@@ -565,7 +565,11 @@ export function finishImageCall({ copied, copyError, originalsDir, failure, pars
   const images = copied.map(({ source, ...image }) => image);
   const asked = requested ? { aspect_ratio: requested.aspect_ratio, tier: requested.tier, count: requested.count } : {};
   if (failure) {
-    if (!copied.length) throw failure;
+    if (!copied.length) {
+      // The shared timeout error names ask_agy's setting; images have their own.
+      if (failure.message) failure.message = failure.message.replace(/`agy_timeout_ms`/g, '`agy_image_timeout_ms`');
+      throw failure;
+    }
     // The shared timeout error names ask_agy's setting; images have their own.
     const reason = String(failure.message || failure).split('\n')[0].slice(0, 300)
       .replace(/`agy_timeout_ms`/g, '`agy_image_timeout_ms`');

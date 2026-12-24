@@ -86,14 +86,16 @@ export function realPathOfTarget(target, linkDepth = 0) {
   }
 }
 
-// Lowercase, backslash separators, no trailing separator.
-export function comparable(folderOrFile) {
-  return folderOrFile.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+// Backslash separators, no trailing separator, and lowercase where the file system ignores letter case
+// (Windows, macOS): on Linux /home/u/PROJ is another folder than /home/u/proj.
+export function comparable(folderOrFile, platform = process.platform) {
+  const key = folderOrFile.replace(/\//g, '\\').replace(/\\+$/, '');
+  return platform === 'win32' || platform === 'darwin' ? key.toLowerCase() : key;
 }
 
-export function isInside(target, fenceDirectory) {
-  const targetKey = comparable(target);
-  const fenceKey = comparable(fenceDirectory);
+export function isInside(target, fenceDirectory, platform = process.platform) {
+  const targetKey = comparable(target, platform);
+  const fenceKey = comparable(fenceDirectory, platform);
   return targetKey === fenceKey || targetKey.startsWith(fenceKey + '\\');
 }
 

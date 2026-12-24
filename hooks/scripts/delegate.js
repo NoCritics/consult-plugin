@@ -3,11 +3,12 @@
 // (mcp/lib/delegate*.js) and prints one JSON object:
 //   node delegate.js <project dir> show
 //     -> {"rows":[...this project's tasks, newest first; each also carries elapsed_ms, folder,
-//                  log_path, report_path, branch, copy_removed, merged_files and first_conflict],
+//                  log_path, report_path, branch, copy_removed, files_left, merged_files and first_conflict],
 //         "elsewhere":[{"project","finished","running"}],   other projects: counts only
-//         "limits":{"codex":{"level","note",...},"agy":{...},"local":{...}},
+//         "limits":{"codex":{"level","note",...},"agy":{...},"local":{...},"opencode":{...}},
 //         "settings":{"workers_edit","table":{"code","research_review","private"},   (each codex, agy,
-//                     local or ask; research_review is "mixed" when the two differ)
+//                     local, opencode or ask, private never opencode; research_review is "mixed" when
+//                     the two differ)
 //                     "fence":{"codex","agy","local","opencode"}, "opencode":{"models":[...]} (the free
 //                     models opencode tries, in order; read-only in the tab), "local_fence_check": "sandbox", "guard" or
 //                     "unchecked" (what holds a fenced Local task: Codex's sandbox, consult's guard, or
@@ -27,19 +28,20 @@
 //     again.
 //   node delegate.js <project dir> stop-all             ->  {"stopped":["<id>",...],"failed":[]}
 //   node delegate.js <project dir> save '{"workers_edit":"copy","table":{"research_review":"agy"},"on_close":"keep"}'
-//     ->  {"settings":{...},"global_written":true|false}
+//     ->  {"settings":{...},"global_written":true|false,"backup_made":true|false}
 //     (a null value puts a setting back to its default; "git":"declined" or null
 //     is also taken: null asks about git again). global_written says whether the
-//     global consult.local.md was written by this save. The tab sends
-//     "keep_backup":true only after a save of this session that returned
-//     global_written: true (that save made the .bak); even then it counts only
-//     if a .bak exists.
+//     global consult.local.md was written by this save, backup_made whether
+//     this save made its .bak. The mod sends "keep_backup":true only after a save
+//     of this session (either tab's) that returned backup_made: true; even then
+//     it counts only if a .bak exists.
 // A refusal (an unknown command or task, a value a setting does not take, a
 // task that cannot be cleared) prints {"error": "<message>"} and exits 0.
 //
 // Stopping is allowed for tasks of any project (the safe direction); clear
 // acts only on tasks of <project dir>. Clearing removes the task's copy and its
-// branch consult/<id> and nothing else: it never commits, stashes or resets.
+// branch consult/<id> (with its refs/consult/<id>/ snapshots) and nothing else:
+// it never commits, stashes or resets.
 // Project settings are saved in ~/.claude/consult-projects.json, the global
 // delegate.* ones in ~/.claude/consult.local.md (the first save of a process
 // keeps a .bak; keep_backup: true in the JSON leaves an earlier .bak alone, as
@@ -62,13 +64,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadSettings, DELEGATE_WORKERS } from '../../mcp/lib/settings.js';
 import { saveDelegateSettings, keepBackup } from '../../mcp/lib/local-runners.js';
-import { gitState, setupAllowed, removeCopy, deleteTaskBranch, decideLocation } from '../../mcp/lib/delegate-git.js';
+import { gitState, setupAllowed, removeCopy, deleteTaskBranch, deleteTaskRefs, decideLocation } from '../../mcp/lib/delegate-git.js';
 import {
   listTasks, readTask, indexRow, projectSettings, saveProjectSettings, MAX_INDEX_ROWS, isTaskId, dataHome, taskFolder, ACTIVE_STATES
 } from '../../mcp/lib/delegate-store.js';
 import {
-  cancelTask, sameProject, needsAttention, limitsView, claimForClear, keepClaim, finishClear, releaseClear, clearPlan
+  cancelTask, sameProject, needsAttention, filesLeft, limitsView, claimForClear, keepClaim, finishClear, releaseClear, clearPlan
 } from '../../mcp/lib/delegate.js';
+import { lastLimits, limitPolicy, OPENCODE_MODEL_KEY_PREFIX } from '../../mcp/lib/delegate-limits.js';
 import { autoLocalSlots } from '../../mcp/lib/delegate-local.js';
 import { readCodexVersion } from '../../mcp/lib/delegate-fence.js';
 import { cachedPiLayer } from '../../mcp/lib/delegate-supervisor.js';
@@ -142,7 +145,9 @@ function rowOf(task, now, project) {
   row.copy_removed = task.copy_removed === true;
   // What the server allows for Clear, so the tab's buttons follow it.
   row.clear_kind = clearPlan(task);
-  // What the tab's state label says of a merge: the files applied, the first left in conflict.
+  // What the tab's state label says of a merge: the files a later merge can still apply, the ones
+  // applied, the first left in conflict.
+  row.files_left = filesLeft(task);
   const merge = task.merge_result;
   row.merged_files = Array.isArray(merge?.applied) ? merge.applied.length : null;
   row.first_conflict = Array.isArray(merge?.conflicts) && merge.conflicts.length > 0 ? String(merge.conflicts[0]) : null;
@@ -226,6 +231,23 @@ function gitView(project, state) {
   return { isRepo: state.isRepo, declined: projectSettings(project).git === 'declined', setupAllowed: state.isRepo ? false : setupAllowed(project) };
 }
 
+// opencode's limits are recorded per model, and a task moves to the next one: opencode is
+// limited only when every configured model is. The note is of the model that frees first.
+function opencodeLimit(models, now) {
+  const known = lastLimits(now);
+  const limited = [];
+  for (const model of models) {
+    const key = `${OPENCODE_MODEL_KEY_PREFIX}${model}`;
+    const policy = limitPolicy(key, known, now);
+    if (policy.level === 'ok') return { level: 'ok', note: '' };
+    limited.push({ ...policy, resetsAt: known[key]?.resets_at ?? Infinity });
+  }
+  if (limited.length === 0) return { level: 'ok', note: '' };
+  limited.sort((first, second) => first.resetsAt - second.resetsAt);
+  const level = limited.every((each) => each.level === 'full') ? 'full' : 'warn';
+  return { level, note: `opencode: every free model is limited. ${limited[0].note}` };
+}
+
 async function show(project) {
   const now = Date.now();
   const tasks = listTasks();
@@ -243,7 +265,7 @@ async function show(project) {
   return {
     rows,
     elsewhere: countsElsewhere(tasks, project),
-    limits: limitsView(DELEGATE_WORKERS, now),
+    limits: { ...limitsView(DELEGATE_WORKERS, now), opencode: opencodeLimit(settings.opencode.models, now) },
     settings,
     git
   };
@@ -291,6 +313,7 @@ async function clear(project, id, optionsText) {
     if (task.worktree) note = await removeCopy(task.project, task, { keepBranch: true });
     keepClaim(id, token);
     if (task.branch) branchDeleted = await deleteTaskBranch(task.project, task.id);
+    if (task.location === 'copy') await deleteTaskRefs(task.project, task.id);
     keepClaim(id, token);
     if (!finishClear(id, token, discard)) throw new Error(`Task ${id} was not removed: it changed while it was being cleared.`);
   } catch (error) {
@@ -353,13 +376,17 @@ function save(project, text) {
   // never leaves half of a save behind.
   if (hasGlobalChange) saveDelegateSettings({ changes: split.global, home, preview: true });
   if (Object.keys(split.project).length > 0) saveProjectSettings(project, split.project);
+  let isBackupMade = false;
   if (hasGlobalChange) {
     // Only when there is a .bak to keep: a first save that wrote no global file made none.
     const earlierBackup = path.join(home, '.claude', 'consult.local.md.bak');
-    if (keepEarlierBackup && fs.existsSync(earlierBackup)) keepBackup();
+    const isKeeping = keepEarlierBackup && fs.existsSync(earlierBackup);
+    if (isKeeping) keepBackup();
+    // A .bak is made of the file as it was: with no file yet there is none.
+    isBackupMade = !isKeeping && fs.existsSync(path.join(home, '.claude', 'consult.local.md'));
     saveDelegateSettings({ changes: split.global, home });
   }
-  return { settings: settingsView(project), global_written: hasGlobalChange };
+  return { settings: settingsView(project), global_written: hasGlobalChange, backup_made: isBackupMade };
 }
 
 // ---- main ----

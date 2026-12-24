@@ -1,4 +1,4 @@
-// The delegate task store: background tasks run by Codex, agy or a local model.
+// The delegate task store: background tasks run by Codex, agy, opencode or a local model.
 //
 // <data>/tasks/<id>/state.json   the truth about one task (brief.md beside it)
 // <data>/index.json              one row per task for the pane, newest first
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { DELEGATE_WORKERS } from './settings.js';
 import { removeWorkerTemp, checkFilePath } from './delegate-fence.js';
 import { realPathOfTarget, isInside } from './pi-fence.js';
-import { isTaskId, sleepSync, lockLostError, writeFileAtomic, writeJsonAtomic, readJsonOrNull } from './json-file.js';
+import { isTaskId, sleepSync, writeFileAtomic, writeJsonAtomic, readJsonOrNull } from './json-file.js';
 
 // The file helpers live in json-file.js (the fence needs them too); callers keep importing them from here.
 export { isTaskId, writeJsonAtomic, readJsonOrNull };
@@ -58,10 +58,10 @@ const INDEX_FIELDS = [
 ];
 
 // What each worker's tasks may do beyond the folder they work in. Codex is
-// `fenced` (an enforced fence) or `full`; agy and local are `fenced` or `none`.
+// `fenced` (an enforced fence) or `full`; agy, local and opencode are `fenced` or `none`.
 // A stored `soft` (0.16.0) reads as `fenced`.
-export const FENCE_VALUES = Object.freeze({ codex: ['fenced', 'full'], agy: ['fenced', 'none'], local: ['fenced', 'none'], opencode: ['fenced', 'none'] });
-export const DEFAULT_FENCE = Object.freeze({ codex: 'fenced', agy: 'fenced', local: 'fenced', opencode: 'fenced' });
+const FENCE_VALUES = Object.freeze({ codex: ['fenced', 'full'], agy: ['fenced', 'none'], local: ['fenced', 'none'], opencode: ['fenced', 'none'] });
+const DEFAULT_FENCE = Object.freeze({ codex: 'fenced', agy: 'fenced', local: 'fenced', opencode: 'fenced' });
 
 // A fence value as the worker reads it: a valid value as is, `soft` as `fenced`,
 // anything else as the worker's default (`fenced` for an unknown worker).
@@ -147,6 +147,8 @@ export function createTask(spec) {
     // When it last began waiting: set again when a follow-up requeues it.
     queued_at: createdAt,
     started_at: null,
+    // When the worker now recorded as worker_pid was spawned: later than started_at after a model switch.
+    worker_started_at: null,
     ended_at: null,
     last_output_at: null,
     worker_session: null,

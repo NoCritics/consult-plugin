@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { dataHome, readTask } from './delegate-store.js';
 import { realPathOfTarget, comparable } from './pi-fence.js';
@@ -23,6 +24,10 @@ const STARTER_GITIGNORE_LINES = ['node_modules/', '.env*', 'dist/', 'build/', '.
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 // The count of uncommitted changes only informs a note: a start does not wait longer than this for it.
 const UNCOMMITTED_COUNT_LIMIT_MS = 5000;
+// A copy being deleted is renamed to this and its id first. No task id starts with a dot.
+const REMOVING_PREFIX = '.removing-';
+const MOVE_ASIDE_PATIENCE_MS = 2000;
+const MOVE_ASIDE_RETRY_MS = 100;
 const INHERITED_GIT_LOCATION_VARIABLES = ['GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE'];
 
 // The one place a git command line is built, for both the async and the sync
@@ -147,12 +152,8 @@ export function decideLocation({ mode, requested, projectSetting, git, gitSettin
 }
 
 function comparablePath(folder) {
-  let resolved = path.resolve(folder);
-  try {
-    resolved = fs.realpathSync.native(resolved);
-  } catch (_) {
-    // a folder that does not exist yet compares by its resolved text
-  }
+  // The missing end of a folder that is gone is kept as written, the rest is its real path.
+  let resolved = realPathOrAsWritten(folder);
   resolved = resolved.replace(/[\\/]+$/, '') || path.parse(resolved).root;
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -225,6 +226,54 @@ export function snapshot(project) {
   return snapshotOf(project);
 }
 
+// What git keeps about the project's worktrees (the user's own and consult's copies),
+// read from .git/worktrees/<name>: [{ adminDir, folder }], `folder` as recorded, there or not.
+async function worktreeRecords(project) {
+  const commonDir = path.normalize((await runGit(project, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim());
+  const adminRoot = path.join(commonDir, 'worktrees');
+  const records = [];
+  if (!fs.existsSync(adminRoot)) return records;
+  for (const adminName of fs.readdirSync(adminRoot)) {
+    const adminDir = path.join(adminRoot, adminName);
+    let recordedDotGit;
+    try {
+      recordedDotGit = fs.readFileSync(path.join(adminDir, 'gitdir'), 'utf8').trim();
+    } catch (_) {
+      continue;
+    }
+    // With worktree.useRelativePaths git records it relative to the admin folder.
+    const dotGit = path.resolve(adminDir, recordedDotGit);
+    if (path.basename(dotGit) === '.git') records.push({ adminDir, folder: path.dirname(dotGit) });
+  }
+  return records;
+}
+
+// Locked with `git worktree lock`, or by a `git worktree add` that is still at work.
+function isLockedRecord(record) {
+  return fs.existsSync(path.join(record.adminDir, 'locked'));
+}
+
+// Whether nothing is at this path. A path that cannot be looked at is not "gone".
+function isGone(target) {
+  try {
+    fs.lstatSync(target);
+    return false;
+  } catch (error) {
+    return error.code === 'ENOENT';
+  }
+}
+
+// Makes git forget one of consult's copies whose folder is gone. Never `git worktree
+// prune`: that forgets every worktree whose folder is absent at the moment, the
+// user's own on an unplugged or network drive included. A record that points
+// anywhere but into consult's worktrees folder, is locked, or whose folder is
+// there, is left alone.
+function forgetGoneCopy(record) {
+  const isConsults = !isOutside(comparablePath(worktreesRoot()), comparablePath(record.folder));
+  if (!isConsults || isLockedRecord(record) || !isGone(record.folder)) return;
+  fs.rmSync(record.adminDir, { recursive: true, force: true });
+}
+
 // A worker can rewrite the `.git` file inside its copy to point at a gitdir
 // whose config runs a program. So that file is never used: the copy's git
 // directory is found from the project's side (the `gitdir` file in the
@@ -239,22 +288,8 @@ async function trustedWorktreeLocation(project, worktree) {
     if (field.startsWith('worktree ') && comparablePath(field.slice('worktree '.length)) === wantedWorktree) listed = true;
   }
   if (!listed) throw new Error(`${worktree} is not a worktree of ${project}`);
-  const commonDir = path.normalize((await runGit(project, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim());
-  const adminRoot = path.join(commonDir, 'worktrees');
-  if (fs.existsSync(adminRoot)) {
-    for (const adminName of fs.readdirSync(adminRoot)) {
-      const adminDir = path.join(adminRoot, adminName);
-      let recordedDotGit;
-      try {
-        recordedDotGit = fs.readFileSync(path.join(adminDir, 'gitdir'), 'utf8').trim();
-      } catch (_) {
-        continue;
-      }
-      const recordedFolder = path.dirname(path.normalize(recordedDotGit));
-      if (path.basename(recordedDotGit) === '.git' && comparablePath(recordedFolder) === wantedWorktree) {
-        return { GIT_DIR: adminDir, GIT_WORK_TREE: path.resolve(worktree) };
-      }
-    }
+  for (const record of await worktreeRecords(project)) {
+    if (comparablePath(record.folder) === wantedWorktree) return { GIT_DIR: record.adminDir, GIT_WORK_TREE: path.resolve(worktree) };
   }
   throw new Error(`no git directory of ${project} is registered for ${worktree}`);
 }
@@ -264,7 +299,36 @@ async function trustedWorktreeLocation(project, worktree) {
 // not a substitute for the start commit: the worker may have committed to it.
 export async function endSnapshot(worktree, project, startCommit) {
   if (!COMMIT_ID_PATTERN.test(startCommit || '')) throw new Error(`no start commit is known for ${worktree}`);
-  return snapshotOf(worktree, await trustedWorktreeLocation(project, worktree), startCommit);
+  const commit = await snapshotOf(worktree, await trustedWorktreeLocation(project, worktree), startCommit);
+  // A copy's folder is named after its task (makeCopy).
+  const taskId = path.basename(worktree);
+  if (isInsideWorktreesRoot(worktree) && SAFE_TASK_ID_PATTERN.test(taskId)) await pinCommit(project, taskId, 'end', commit);
+  return commit;
+}
+
+// The snapshots are on no branch, so `git gc` would delete them, and with them a task's
+// unmerged work. A ref under refs/consult/<task id>/ keeps one: `end` for the newest end
+// snapshot, merged/<commit> for each one a merge was made from (a later merge counts from
+// it). No branch or tag list shows these refs and a plain `git push` does not send them.
+// A ref that cannot be written costs only that protection: the snapshot itself is good.
+async function pinCommit(project, taskId, name, commit) {
+  await gitSucceeds(project, ['update-ref', `refs/consult/${taskId}/${name}`, commit]);
+}
+
+export async function pinMergedCommit(project, taskId, commit) {
+  if (!SAFE_TASK_ID_PATTERN.test(taskId) || !COMMIT_ID_PATTERN.test(commit || '')) return;
+  await pinCommit(project, taskId, `merged/${commit}`, commit);
+}
+
+// Lets go of a task's snapshots, when the task itself goes. Nothing to do in a
+// project that is no longer a git repository.
+export async function deleteTaskRefs(project, taskId) {
+  if (!SAFE_TASK_ID_PATTERN.test(taskId)) throw new Error(`unsafe task id: ${JSON.stringify(taskId)}`);
+  if (!await gitSucceeds(project, ['rev-parse', '--git-dir'])) return;
+  const names = await runGit(project, ['for-each-ref', '--format=%(refname)', `refs/consult/${taskId}/`]);
+  for (const name of names.split('\n')) {
+    if (name.trim() !== '') await runGit(project, ['update-ref', '-d', name.trim()]);
+  }
 }
 
 export function worktreesRoot() {
@@ -444,18 +508,66 @@ function isInsideWorktreesRoot(folder) {
   return !isOutside(path.resolve(worktreesRoot()), path.resolve(folder));
 }
 
+// Whether a copy is only part of one: its folder is there without the .git file
+// every copy has. A removal that stopped halfway left such copies before copies
+// were moved aside first (.git goes first); its missing files would count as
+// deletions, so nobody may work in it or merge it.
+export function isCopyIncomplete(worktree) {
+  return typeof worktree === 'string' && fs.existsSync(worktree) && !fs.existsSync(path.join(worktree, '.git'));
+}
+
+// Moves a copy out of its place in one step, so it is there whole or not at all:
+// deleting in place would stop halfway when a program works in a subfolder or
+// holds a file open. Returns the new path, or null when the copy was gone already.
+// Throws when it cannot be moved; the copy is then untouched.
+async function moveCopyAside(folder) {
+  const aside = path.join(worktreesRoot(), `${REMOVING_PREFIX}${path.basename(folder)}-${randomBytes(4).toString('hex')}`);
+  const giveUpAt = Date.now() + MOVE_ASIDE_PATIENCE_MS;
+  while (true) {
+    try {
+      fs.renameSync(folder, aside);
+      return aside;
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      // Windows refuses while anything in the folder is open, a virus scanner's short look included.
+      const isInUse = error.code === 'EPERM' || error.code === 'EBUSY' || error.code === 'EACCES';
+      if (!isInUse) throw error;
+      if (Date.now() >= giveUpAt) throw new Error(`the copy ${folder} is in use by a program (${error.code}), so it was left as it is`);
+      await new Promise((resolve) => setTimeout(resolve, MOVE_ASIDE_RETRY_MS));
+    }
+  }
+}
+
+// Deletes a copy that was moved aside. What cannot be deleted now stays, out of
+// every task's way, until pruneOrphans tries again.
+function deleteMovedCopy(aside) {
+  try {
+    fs.rmSync(aside, { recursive: true, force: true });
+  } catch (_) { /* tried again by pruneOrphans */ }
+}
+
 async function removeWorktreeFolder(project, folder) {
   if (!isInsideWorktreesRoot(folder)) throw new Error(`refusing to remove ${folder}: not under the delegate worktrees folder`);
-  // Not `git worktree remove`: it would read the copy's own (worker-writable) .git file.
-  fs.rmSync(folder, { recursive: true, force: true });
+  let record = null;
+  let note = '';
   try {
-    await runGit(project, ['worktree', 'prune']);
+    const wantedFolder = comparablePath(folder);
+    for (const candidate of await worktreeRecords(project)) {
+      if (comparablePath(candidate.folder) === wantedFolder) record = candidate;
+    }
   } catch (error) {
-    // A project that is no longer a git repository has no registration to forget; any other failure is real.
+    // A project that is no longer a git repository has no record to forget; any other failure is real.
     if (await gitSucceeds(project, ['rev-parse', '--git-dir'])) throw error;
-    return 'The project is no longer a git repository, so git was not told the copy is gone.';
+    note = 'The project is no longer a git repository, so git was not told the copy is gone.';
   }
-  return '';
+  if (record !== null && isLockedRecord(record) && !isGone(folder)) {
+    throw new Error(`the copy ${folder} is locked in git, so it was left as it is (git worktree unlock frees it)`);
+  }
+  // Not `git worktree remove`: it would read the copy's own (worker-writable) .git file.
+  const aside = await moveCopyAside(folder);
+  if (aside !== null) deleteMovedCopy(aside);
+  if (record !== null) forgetGoneCopy(record);
+  return note;
 }
 
 // Removes a task's copy (and, unless `keepBranch`, its branch). Returns a note
@@ -486,17 +598,26 @@ export async function deleteTaskBranch(project, taskId) {
   return deleteBranchIfPresent(project, `consult/${taskId}`);
 }
 
-// Forgets worktrees whose folder is gone, and removes worktree folders that no
-// task owns any more. Returns the ids of the folders it removed.
+// Forgets consult's own worktrees whose folder is gone, removes worktree folders that no task
+// owns any more, and deletes what is left of copies that were moved aside.
+// Returns the ids of the folders it removed.
 export async function pruneOrphans(project) {
-  await runGit(project, ['worktree', 'prune']);
   const removed = [];
   if (!fs.existsSync(worktreesRoot())) return removed;
+  for (const record of await worktreeRecords(project)) forgetGoneCopy(record);
   for (const entry of fs.readdirSync(worktreesRoot(), { withFileTypes: true })) {
-    if (!entry.isDirectory() || !SAFE_TASK_ID_PATTERN.test(entry.name)) continue;
-    if (readTask(entry.name) !== null) continue;
-    await removeWorktreeFolder(project, path.join(worktreesRoot(), entry.name));
-    removed.push(entry.name);
+    if (!entry.isDirectory()) continue;
+    const folder = path.join(worktreesRoot(), entry.name);
+    if (entry.name.startsWith(REMOVING_PREFIX)) {
+      deleteMovedCopy(folder);
+      continue;
+    }
+    if (!SAFE_TASK_ID_PATTERN.test(entry.name) || readTask(entry.name) !== null) continue;
+    try {
+      await removeWorktreeFolder(project, folder);
+      removed.push(entry.name);
+      await deleteTaskRefs(project, entry.name);
+    } catch (_) { /* in use: tried again at the next start; the other folders still go */ }
   }
   return removed;
 }
@@ -663,6 +784,9 @@ function resolvedRelativePath(root, relativePath) {
   return [...resolvedPart.filter((segment) => segment !== ''), ...segments.slice(existingCount)].join('/');
 }
 
+const NO_FILE_THERE = 'not a regular file';
+const PARENT_IS_NO_FOLDER = 'a parent of the path is not a folder';
+
 // The task's end commit is worker-controlled, so a path from it is only written
 // or deleted after this passes: inside the repository, not under .git, and no
 // existing component of it (including the file itself) a symlink or junction.
@@ -692,14 +816,43 @@ function unsafeTargetReason(root, relativePath) {
     }
     if (info.isSymbolicLink()) return 'symlink or junction in path';
     const isLast = index === segments.length - 1;
-    if (isLast && !info.isFile()) return 'not a regular file';
-    if (!isLast && !info.isDirectory()) return 'a parent of the path is not a folder';
+    if (isLast && !info.isFile()) return NO_FILE_THERE;
+    if (!isLast && !info.isDirectory()) return PARENT_IS_NO_FOLDER;
     deepestExisting = candidate;
   }
   const realRoot = fs.realpathSync.native(root);
   const realDeepest = path.relative(realRoot, fs.realpathSync.native(deepestExisting));
   if (realDeepest.startsWith('..') || path.isAbsolute(realDeepest)) return 'path leaves the repository';
   return null;
+}
+
+function isFolder(absolutePath) {
+  try {
+    return fs.lstatSync(absolutePath).isDirectory();
+  } catch (_) {
+    return false;
+  }
+}
+
+// Whether a folder holds nothing but folders, however deep. `except` is one file that
+// does not count. A link of any kind counts as content and is never followed.
+function holdsOnlyFolders(folder, except = null) {
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    const child = path.join(folder, entry.name);
+    if (entry.isDirectory()) {
+      if (!holdsOnlyFolders(child, except)) return false;
+    } else if (except === null || comparable(child) !== comparable(except)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Removes a folder that holdsOnlyFolders. rmdir refuses a folder with anything in it, so
+// a file that appears meanwhile stops this with an error and is never deleted.
+function removeEmptyFolders(folder) {
+  for (const name of fs.readdirSync(folder)) removeEmptyFolders(path.join(folder, name));
+  fs.rmdirSync(folder);
 }
 
 function readWorkingFile(absolutePath) {
@@ -912,7 +1065,19 @@ async function applyOneChange(context, result, status, relativePath, entry, rena
     result.skipped.push({ path: relativePath, reason: modeReason });
     return;
   }
-  const unsafeReason = unsafeTargetReason(context.root, relativePath);
+  const absolutePath = path.join(context.root, ...relativePath.split('/'));
+  let unsafeReason = unsafeTargetReason(context.root, relativePath);
+  const isFolderThere = unsafeReason === NO_FILE_THERE && isFolder(absolutePath);
+  if (status === 'D' && (unsafeReason === PARENT_IS_NO_FOLDER || isFolderThere)) {
+    // There is no such file in the project any more, so there is nothing left to delete.
+    result.applied.push(relativePath);
+    return;
+  }
+  // Empty folders are nothing git knows of; they only stand where the task's file goes.
+  if (status === 'A' && isFolderThere && !isHeldTarget(context, relativePath) && holdsOnlyFolders(absolutePath)) {
+    removeEmptyFolders(absolutePath);
+    unsafeReason = unsafeTargetReason(context.root, relativePath);
+  }
   if (unsafeReason !== null) {
     result.skipped.push({ path: relativePath, reason: unsafeReason });
     return;
@@ -921,7 +1086,6 @@ async function applyOneChange(context, result, status, relativePath, entry, rena
     await holdFile(context, result, status, relativePath, entry, renamedFrom);
     return;
   }
-  const absolutePath = path.join(context.root, ...relativePath.split('/'));
   for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
     const current = readWorkingFile(absolutePath);
     const outcome = await decideOutcome(context, status, relativePath, entry, current);
@@ -949,31 +1113,143 @@ async function applyOneChange(context, result, status, relativePath, entry, rena
 
 // One file failing (read-only, locked, a filter that errors) is recorded and the
 // merge goes on, so the caller always has a full account of what was written.
+// Returns the reason the file was skipped, or null when the project now has the
+// change (applied, held, or left as a conflict with the task's version in it or beside it).
 async function mergeOneFile(context, result, status, relativePath, entry, renamedFrom = null) {
+  const skippedBefore = result.skipped.length;
   try {
     if (entry === undefined) throw new Error('no diff entry for this path');
     await applyOneChange(context, result, status, relativePath, entry, renamedFrom);
   } catch (error) {
     result.skipped.push({ path: relativePath, reason: error.code || error.message });
   }
+  return result.skipped.length > skippedBefore ? result.skipped[result.skipped.length - 1].reason : null;
 }
 
-// A rename is merged as a delete of the old path and an add of the new one, unless
-// either path is held: then the whole rename is held, so the user's old file is not
+const KEPT_OLD_FILE = 'kept: its new path was not written: ';
+
+// The old file of a rename stays while its new path was not written; both are reported.
+function keepOldFile(result, oldPath, newPathReason) {
+  result.skipped.push({ path: oldPath, reason: `${KEPT_OLD_FILE}${newPathReason}` });
+}
+
+// Skips that no later merge can change: they come from the path or the kind of
+// file the task made, not from what is in the project now.
+const PERMANENT_SKIP_REASONS = Object.freeze(['symlink', 'submodule', 'path escapes the repository', 'short (8.3) name', 'path is inside .git']);
+
+export function isPermanentSkip(reason) {
+  const cause = String(reason).startsWith(KEPT_OLD_FILE) ? String(reason).slice(KEPT_OLD_FILE.length) : reason;
+  return PERMANENT_SKIP_REASONS.includes(cause);
+}
+
+// Whether both paths are one file on disk: a rename that only changes letter
+// case, where the file system ignores it.
+function isSameFile(root, firstPath, secondPath) {
+  try {
+    return fs.realpathSync.native(path.join(root, ...firstPath.split('/'))) === fs.realpathSync.native(path.join(root, ...secondPath.split('/')));
+  } catch (_) {
+    return false;
+  }
+}
+
+// Whether a rename's new path cannot be written before the old file is gone: the old file
+// is where the new path's folder goes (notes -> notes/index.md), or it is the only file
+// in the folder that stands where the new file goes (notes/index.md -> notes).
+function isOldFileInTheWay(context, change) {
+  if (comparable(change.path).startsWith(`${comparable(change.oldPath)}\\`)) return true;
+  if (!comparable(change.oldPath).startsWith(`${comparable(change.path)}\\`)) return false;
+  const newAbsolute = path.join(context.root, ...change.path.split('/'));
+  try {
+    return isFolder(newAbsolute) && holdsOnlyFolders(newAbsolute, path.join(context.root, ...change.oldPath.split('/')));
+  } catch (_) {
+    return false;
+  }
+}
+
+// Such a rename: the old file is deleted first, and put back when the new one is then
+// not written.
+async function mergeRenameOverOldFile(context, result, change, entry) {
+  const absoluteOldPath = path.join(context.root, ...change.oldPath.split('/'));
+  let oldBytes = null;
+  try {
+    oldBytes = readWorkingFile(absoluteOldPath);
+  } catch (_) { /* a folder already, or unreadable: the delete below reports it */ }
+  await mergeOneFile(context, result, 'D', change.oldPath, entry);
+  const wasDeleted = oldBytes !== null && isGone(absoluteOldPath);
+  const reason = await mergeOneFile(context, result, 'A', change.path, entry);
+  if (reason === null || !wasDeleted) return;
+  try {
+    fs.rmdirSync(absoluteOldPath);
+  } catch (_) { /* no empty folder was made in its place */ }
+  try {
+    fs.mkdirSync(path.dirname(absoluteOldPath), { recursive: true });
+    fs.writeFileSync(absoluteOldPath, oldBytes, { flag: 'wx' });
+  } catch (_) {
+    try {
+      saveSideCopy(context, result, change.oldPath, oldBytes);
+    } catch (__) { /* the task's copy and its commits still have it */ }
+  }
+  result.applied.splice(result.applied.lastIndexOf(change.oldPath), 1);
+  keepOldFile(result, change.oldPath, reason);
+}
+
+// A rename is merged as an add of the new path and then, only when the project has
+// the new file, a delete of the old one, so the content is never in neither place.
+// When either path is held the whole rename is held: the user's old file is not
 // deleted for a new file that was only saved beside its path.
-async function mergeOneChange(context, result, change, entries) {
-  const entry = entries.get(change.path);
-  if (change.status === 'R') {
-    const isOldSideUsable = entry !== undefined && blockedByMode('D', entry) === null && unsafeTargetReason(context.root, change.oldPath) === null;
-    if (isOldSideUsable && (isHeldTarget(context, change.oldPath) || isHeldTarget(context, change.path))) {
-      await mergeOneFile(context, result, 'A', change.path, entry, change.oldPath);
+async function mergeRename(context, result, change, entry) {
+  const isOldSideUsable = entry !== undefined && blockedByMode('D', entry) === null && unsafeTargetReason(context.root, change.oldPath) === null;
+  if (isOldSideUsable && (isHeldTarget(context, change.oldPath) || isHeldTarget(context, change.path))) {
+    await mergeOneFile(context, result, 'A', change.path, entry, change.oldPath);
+    return;
+  }
+  if (isOldSideUsable && unsafeTargetReason(context.root, change.path) === null && isSameFile(context.root, change.oldPath, change.path)) {
+    // Deleting the old path would delete the new file: it is renamed, then merged like any changed file.
+    try {
+      fs.renameSync(path.join(context.root, ...change.oldPath.split('/')), path.join(context.root, ...change.path.split('/')));
+    } catch (error) {
+      result.skipped.push({ path: change.path, reason: error.code || error.message });
       return;
     }
-    await mergeOneFile(context, result, 'D', change.oldPath, entry);
-    await mergeOneFile(context, result, 'A', change.path, entry);
-  } else {
-    await mergeOneFile(context, result, change.status, change.path, entry);
+    await mergeOneFile(context, result, 'M', change.path, entry);
+    return;
   }
+  if (isOldFileInTheWay(context, change)) {
+    await mergeRenameOverOldFile(context, result, change, entry);
+    return;
+  }
+  const reason = await mergeOneFile(context, result, 'A', change.path, entry);
+  if (reason === null) await mergeOneFile(context, result, 'D', change.oldPath, entry);
+  else keepOldFile(result, change.oldPath, reason);
+}
+
+async function mergeOneChange(context, result, change, entries) {
+  const entry = entries.get(change.path);
+  if (change.status === 'R') await mergeRename(context, result, change, entry);
+  else await mergeOneFile(context, result, change.status, change.path, entry);
+}
+
+// The changes in the order to merge them: those whose new file has a folder in its place, or a
+// file in its folder's place, come last, since another change of the task may clear the way.
+function blockedLast(context, changes) {
+  const ready = [];
+  const blocked = [];
+  for (const change of changes) {
+    const reason = change.status === 'A' || change.status === 'R' ? unsafeTargetReason(context.root, change.path) : null;
+    (reason === NO_FILE_THERE || reason === PARENT_IS_NO_FOLDER ? blocked : ready).push(change);
+  }
+  return [...ready, ...blocked];
+}
+
+// Whether a carried rename has only its old file left to delete: an earlier merge
+// wrote the new one, which the user may have edited since, so it is not merged again.
+function isOnlyOldFileLeft(context, change, wanted) {
+  if (change.status !== 'R' || wanted.has(change.path) || !wanted.has(change.oldPath)) return false;
+  let isNewFileThere = false;
+  try {
+    isNewFileThere = fs.lstatSync(path.join(context.root, ...change.path.split('/'))).isFile();
+  } catch (_) { /* not there, or its folder is a file now */ }
+  return isNewFileThere && !isSameFile(context.root, change.oldPath, change.path);
 }
 
 // Applies what the task changed between `start_commit` and `end_commit` to the
@@ -984,7 +1260,9 @@ async function mergeOneChange(context, result, change, entries) {
 // - applied: written, deleted, or already what the task made it.
 // - conflicts: both sides changed; the user's file is kept (with markers if text).
 // - skipped: [{ path, reason }] not touched: unsafe path, symlink/submodule entry,
-//   a write that failed, a side copy that could not be saved.
+//   a write that failed, a side copy that could not be saved. The old path of a
+//   rename whose new path was skipped is listed too: its file is kept.
+//   isPermanentSkip(reason) tells which of them no later merge can apply.
 // - held: [{ path, task_copy, reason }] files that run or configure tools
 //   (HELD_PATH_RULES); never written in place. task_copy is null for a delete.
 // - task_copies: [{ path, task_copy }] every side copy written (<file>.task, then
@@ -1016,16 +1294,21 @@ export async function mergeCopy(project, { start_commit, end_commit, carried = [
     // Merged from the carried bases first, so a path in both ranges goes through once, from the older base.
     const done = new Set();
     for (const [base, wanted] of pathsByBase) {
-      const changes = await changedFiles(project, base, end_commit);
+      const changes = blockedLast(context, await changedFiles(project, base, end_commit));
       const entries = await rawDiffEntries(project, base, end_commit);
       for (const change of changes) {
         if (done.has(change.path) || !(wanted.has(change.path) || (change.status === 'R' && wanted.has(change.oldPath)))) continue;
+        if (isOnlyOldFileLeft(context, change, wanted)) {
+          await mergeOneFile(context, result, 'D', change.oldPath, entries.get(change.path));
+          done.add(change.oldPath);
+          continue;
+        }
         await mergeOneChange(context, result, change, entries);
         done.add(change.path);
         if (change.status === 'R') done.add(change.oldPath);
       }
     }
-    const changes = await changedFiles(project, start_commit, end_commit);
+    const changes = blockedLast(context, await changedFiles(project, start_commit, end_commit));
     const entries = await rawDiffEntries(project, start_commit, end_commit);
     for (const change of changes) {
       if (done.has(change.path) || (change.status === 'R' && done.has(change.oldPath))) continue;

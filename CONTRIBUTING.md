@@ -15,6 +15,9 @@ cd mcp
 npm install
 node smoke-test.js        # initialise + tools/list + codex_login_status (no LLM cost)
 node unit-test.js         # offline assertions on lib helpers (no LLM cost)
+node delegate-test.js --list   # the delegate tests' parts; name one to run it
+npm test                  # = node run-tests.js: unit, smoke and every delegate part, two lanes at a time
+node run-tests.js unit door    # or only the named ones
 ```
 
 The band, pane and health line (the function-hooks module in `hooks/`) have their own tests in `tests/`, run from the plugin's folder:
@@ -33,13 +36,13 @@ The `live-test.js`, `chat-test.js`, `chat-end-test.js`, `council-test.js` and `i
 The plugin runs on Windows + POSIX. Several patterns look unusual but are deliberate — don't "fix" them without understanding why:
 
 - **`shell: true` on Windows in `mcp/lib/resolve-cmd.js`.** Required to launch `.cmd` shims. Node 18.20+ refuses to spawn `.cmd` directly without it (CVE-2024-27980). The DEP0190 suppression in `mcp/consult.js` is the consequence.
-- **`mcp/lib/spawn-cli.js` `runCli` is the only subprocess entry point.** It owns EPIPE safety, the 8 MiB per-stream buffer cap, Windows tree-kill via `taskkill /T /F`, and PII scrubbing on error messages. New subprocess work should go through it.
+- **`mcp/lib/spawn-cli.js` `runCli` is the entry point for the one-shot CLI calls** (ask, chat, image, council, status). It owns EPIPE safety, the 8 MiB per-stream buffer cap, Windows tree-kill via `taskkill /T /F`, and PII scrubbing on error messages. New calls of that kind should go through it. Others spawn on their own: `codexLoginStart` (below), the delegate supervisor (the supervisor process itself and the workers), `delegate-git.js` (git), `delegate-fence.js` and `sandbox-probe.js` (the Codex sandbox), `opencode-models.js`, the process queries of the supervisor and `delegate-sweep.js`, `local-runners.js` (`reg`), `local-models.js` (`nvidia-smi`), `resolve-cmd.js` (`where`) and `auth-check.js`.
 - **`mcp/lib/util.js` validators are mandatory** for any path that takes `model`, `session_id`, or `reasoning_effort`. They close the argv-injection surface created by `shell: true`.
 - **`mcp/lib/util.js` `scrubPii`** wraps every error string that embeds raw CLI stdout/stderr before it crosses the MCP boundary. New error paths embedding raw output must do the same.
 - **`codexLoginStart` is bespoke** (not via `runCli`) because the lifecycle is genuinely different — it resolves mid-stream when the verification URL appears and unrefs the child.
 - **`hooks/scripts/auth-check.js` imports `mcp/lib/resolve-cmd.js` and `mcp/lib/settings.js`** rather than copying them. Keep those two modules -- and everything they import -- free of npm dependencies (no `@modelcontextprotocol/sdk`), so the hook stays fast and never depends on `node_modules`.
 - **Arguments go through `shellSafeArgs`** (in `runCli`). Under `shell: true` Node joins argv with spaces unescaped: whitespace splits an arg, `''` vanishes (use `EMPTY_ARG`), and cmd.exe metacharacters are refused. Prompts always travel via stdin, never argv.
-- **Codex `exec resume` does NOT accept `-s` or `--color`.** Both are inherited from the original session. Adding them silently breaks chat-send.
+- **Codex `exec resume` does NOT accept `-s` or `--color`.** Adding them silently breaks chat-send. The colour setting is inherited from the original session; the sandbox is passed again as a `sandbox_mode` config override (`-c`).
 - **Gemini uses `--prompt=` (empty attached form), not `-p ""`.** The latter collapses to a single empty token under cmd.exe `shell:true` on Windows.
 - **The function-hooks module (`hooks/register.tsx`, `hooks/mod/`, `hooks/ui/`) runs with no Node and no DOM.** Files, processes, time and settings go through `$`. The engine refuses a module that passes `$` to anything but a function declared at the top of the same file or imported, that hooks `session.start` twice without a matcher, or that reads or writes `$.state` through an atom created in another file: each file declares the atoms it uses (`hooks/mod/state.ts` holds only their initial values).
 - **The `tool.call` hook never changes what Claude receives, except on Cancel,** and its `.catch` passes the call on. Keep it that way: consult must behave as if the module were absent when the module fails.
@@ -89,7 +92,7 @@ Include:
 |---|---|---|---|
 | `claude plugin test .` | the plugin folder | free | the band, pane and health line (`tests/`) |
 | `claude plugin validate .` | the plugin folder | free | |
-| `npm test` | `mcp/` | free | nothing: unit tests, the delegate tests (fake workers, a temporary git repository) and an MCP smoke test |
+| `npm test` | `mcp/` | free | nothing: `run-tests.js` runs unit, smoke and the delegate tests' parts (fake workers, a temporary git repository) in two lanes |
 | `npm run test:local` | `mcp/` | free | a local runner with a model; skips without one, and on llama-swap uses `fast` only |
 | `npm run test:live` | `mcp/` | ~2 LLM calls | codex and agy signed in |
 | `npm run test:chat` | `mcp/` | ~4 LLM calls | codex and agy signed in |
@@ -125,29 +128,39 @@ consult/
     consult.js                # tool registry + request dispatch
     lib/
       codex.js  agy.js  gemini.js  claude.js  local.js   # one wrapper per provider
+      defaults.js             # reads defaults.json
       council.js              # generate -> anonymize -> judge -> Borda
       local-runners.js        # runner types, keys, detection, nicknames, setup writes
       local-models.js         # Ollama's inventory: facts, nickname proposals, quant swaps
       local-setup.js          # local_setup and local_unload, shared with the pane
+      local-speeds.js         # decode speeds measured on this machine's calls
       delegate.js             # the eight delegate tools
       delegate-route.js       # worker words, aliases and the default table
       delegate-store.js       # task folders, state files, the index, per-project settings
-      delegate-workers.js     # codex, agy and pi command lines and output parsers
+      delegate-workers.js     # codex, agy, opencode and pi command lines and output parsers
+      opencode-models.js      # finds opencode and which of its models are free
+      delegate-fence.js       # temp folders, the Codex sandbox self-test and its cache, pi's launcher
+      sandbox-probe.js        # runs inside the sandbox to check what it refuses
+      pi-fence.js             # the pi extension that refuses edits outside the work folder
       delegate-supervisor.js  # runs one task: time limit, watchdog, stop on close, leftovers
       delegate-git.js         # copies (worktrees), file-by-file merge, held files, git setup
-      delegate-limits.js      # Codex and agy usage limits
+      delegate-limits.js      # usage limits: Codex, agy, local, and opencode per model
       delegate-local.js       # local queue and slots
       delegate-sweep.js       # heartbeat and clean-up of dead tasks
       pi-provider.js          # the pi extension that points a local task at your runner
       image.js                # image validation and PNG downscaling
+      codex-image.js          # GPT images through the Codex CLI
+      long-answer.js          # saves a very long answer to a file
       spawn-cli.js            # subprocess runner: timeouts, buffer cap, tree-kill
       resolve-cmd.js          # CLI lookup: PATH, .cmd shims, install locations
       settings.js             # consult.local.md loader
       defaults.json           # time-limit defaults shared with the band
       util.js                 # validators, PII scrubbing, INCOMPLETE errors
+      json-file.js            # task-id format, sync sleep, JSON written by rename
     vendor/                   # the MCP SDK, bundled (npm run build:vendor), and its licenses
     build-vendor.js           # builds vendor/ from node_modules
     delegate-run.js           # entry of a task's detached supervisor
+    run-tests.js              # npm test: unit, smoke and the delegate parts
     *-test.js, test-helpers.js
 ```
 
@@ -161,7 +174,6 @@ Not scheduled.
 - Images in chats; local chats.
 - Answers side by side without judging; a one-line reason per council judge.
 - Progress notifications for long calls.
-- Fencing for the pi and agy workers.
 - Background tasks in Claude Desktop.
 
 ## License

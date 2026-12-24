@@ -126,7 +126,7 @@ export function summaryLine(message) {
 }
 
 // Last resort when the task record cannot be written.
-export function writeSupervisorError(taskId, error) {
+function writeSupervisorError(taskId, error) {
   try {
     const folder = taskFolder(taskId);
     fs.mkdirSync(folder, { recursive: true });
@@ -422,7 +422,7 @@ async function recordEnd(context, outcome) {
     if (outcome.denied && outcome.denied.length > 0) changes.denied = outcome.denied;
     if (outcome.refusedPaths && outcome.refusedPaths.length > 0) changes.refused_paths = outcome.refusedPaths;
     // agy's own error text: scrubbed and capped like a failure summary.
-    if (context.copyBackWarning) addWarning(context.copyBackWarning);
+    if (context.copyBackWarning) addWarning(scrubPii(context.redact(context.copyBackWarning)));
     if (outcome.warning) addWarning(oneLine(scrubPii(context.redact(outcome.warning)), FAILURE_SUMMARY_MAX_CHARS));
     if (outcome.finalMessage) {
       try {
@@ -461,7 +461,8 @@ async function recordEnd(context, outcome) {
     if (context.survivorWarning !== null) {
       addWarning(context.survivorWarning);
     }
-    changes.summary = context.redact(summary);
+    // Worker and error text reaches the MCP result through here.
+    changes.summary = scrubPii(context.redact(summary));
     context.io.updateTask(context.taskId, changes);
     recordLearnedLimits(context, outcome);
   } catch (error) {
@@ -540,14 +541,16 @@ function outcomeOfRun(context, exit, parsed, rolloutLimits) {
   if (parsed.error !== null) {
     // An agy run that exited 0 with no summary, only refused commands: recordEnd settles it once the copy is looked at.
     const onlyRefused = parsed.refusedOnly === true && exit.code === 0 && parsed.finalMessage === null;
-    return { ...base, state: onlyRefused ? 'unfinished' : 'failed', summary: oneLine(parsed.error, FAILURE_SUMMARY_MAX_CHARS) };
+    return { ...base, state: onlyRefused ? 'unfinished' : 'failed', summary: oneLine(scrubPii(context.redact(parsed.error)), FAILURE_SUMMARY_MAX_CHARS) };
   }
+  // Redacted before it is cut to a line: a secret cut in half would no longer be recognised.
+  const answerLine = () => summaryLine(scrubPii(context.redact(parsed.finalMessage)));
   // agy 1.2.10+ exits 3 on its ERROR result, so a complete answer with a warning is done whatever the code.
   if (parsed.warning && parsed.finalMessage !== null) {
-    return { ...base, state: task.hold ? 'held' : 'done', summary: summaryLine(parsed.finalMessage) ?? 'Finished with no final message.' };
+    return { ...base, state: task.hold ? 'held' : 'done', summary: answerLine() ?? 'Finished with no final message.' };
   }
   if (exit.code === 0 && parsed.complete) {
-    const line = parsed.finalMessage === null ? null : summaryLine(parsed.finalMessage);
+    const line = parsed.finalMessage === null ? null : answerLine();
     return { ...base, state: task.hold ? 'held' : 'done', summary: line ?? 'Finished with no final message.' };
   }
   if (exit.code === 0) {
@@ -676,8 +679,9 @@ function insideProjectReason(programs) {
 // launcher or null. The folders are the work folder and the task's other folders (its project, its copy);
 // no codex or pi inside any of them is run. skipFolderChecks leaves out the two checks on the work folder
 // itself (broad, holds consult's files): the tab sets it when the project's write tasks run in a copy, which
-// is never broad and never holds consult's files. The tab uses the same checks (hooks/scripts/delegate.js).
-export function piGuardReason({ codex, pi, launcherPath, workFolder, protectedFolders = [], skipFolderChecks = false }) {
+// is never broad and never holds consult's files (the tab, hooks/scripts/delegate.js, through cachedPiLayer).
+// A fenced opencode task makes the first of these checks too (sandboxHostReason), without pi's.
+function piGuardReason({ codex, pi, launcherPath, workFolder, protectedFolders = [], skipFolderChecks = false }) {
   const guardedFolders = [workFolder, ...protectedFolders];
   const hostReason = sandboxHostReason({ codex, programs: 'codex or pi', workFolder, guardedFolders, skipFolderChecks });
   if (hostReason !== null) return hostReason;
@@ -792,7 +796,7 @@ async function planOpencode(context, options, settings, workFolder) {
   } catch (error) {
     return refuse(`Failed: ${error.message}`);
   }
-  const chosen = chooseModels({ listed: choices.listed, explicit: task.model ?? null, free: choices.free });
+  const chosen = chooseModels({ listed: choices.listed, explicit: task.model ?? null, free: choices.free, settled: free.settled });
   if (!chosen.ok) return refuse(`Failed: ${chosen.reason}`);
 
   const now = context.now();
@@ -862,7 +866,7 @@ async function runWorker(context, command, childEnvironmentValues) {
   else if (task.model === null && command.model) modelField = { model: command.model };
   io.updateTask(task.id, {
     state: 'running', started_at: context.startedAt, ended_at: null, stop_reason: null, supervisor_pid: process.pid,
-    supervisor_beat_at: runStartedAt, worker_pid: child.pid, worker_real_pid: null, log_path: logPath, fenced: command.fenced, fence_layer: command.fenceLayer,
+    supervisor_beat_at: runStartedAt, worker_pid: child.pid, worker_started_at: runStartedAt, worker_real_pid: null, log_path: logPath, fenced: command.fenced, fence_layer: command.fenceLayer,
     fence_layer_reason: command.fenceReason ?? null, fence_layer_changed: layerChange(task.fence_layer, command.fenceLayer),
     followup: null, summary: null, final_path: null, end_commit: null, limit: null, limit_hit: null, denied: null, refused_paths: null,
     warning: command.warning ?? null, read_only_edits: null, other_changes: null,
@@ -1216,6 +1220,8 @@ async function superviseTask(context, options) {
   // opencode: its fence, models and sandbox are decided before anything is staged.
   let opencodePlan = null;
   if (task.worker === 'opencode') {
+    // An OpenRouter model's run gets this key, and a worker can print its environment.
+    if (process.env.OPENROUTER_API_KEY) context.secrets.push(process.env.OPENROUTER_API_KEY);
     opencodePlan = await planOpencode(context, options, settings, workFolder);
     if (opencodePlan.outcome !== undefined) {
       await recordEnd(context, opencodePlan.outcome);

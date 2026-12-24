@@ -199,6 +199,17 @@ export function world(on: On, options: WorldOptions = {}): World {
     if (text === undefined) throw new Error(`ENOENT: ${path}`)
     return { value: text }
   })
+  // The entries directly in a folder, from the files under it.
+  on('fs.list', ($, e) => {
+    const folder = `${slashes(e.path ?? '')}/`
+    const entries = []
+    for (const path of Object.keys(files)) {
+      const name = path.slice(folder.length)
+      if (!path.startsWith(folder) || name.includes('/')) continue
+      entries.push({ name, kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })
+    }
+    return { value: entries }
+  })
   on('ui.toast', ($, e) => {
     seen.toasts.push(e.text)
     return { value: undefined }
@@ -342,8 +353,8 @@ export function setDelegateIndex(w: World, rows: Record<string, unknown>[]): voi
   w.files[`${DELEGATE_DATA}/index.json`] = delegateIndexText(rows)
 }
 
-export function beatInstance(w: World, instance: string, at: number): void {
-  w.files[`${DELEGATE_DATA}/servers/${instance}.json`] = JSON.stringify({ pid: 4242, at })
+export function beatInstance(w: World, instance: string, at: number, session: string | null = null): void {
+  w.files[`${DELEGATE_DATA}/servers/${instance}.json`] = JSON.stringify({ pid: 4242, at, session })
 }
 
 // Stands in for the delegate tools that start or reopen a task: each answers

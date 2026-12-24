@@ -17,6 +17,11 @@ export const SETTINGS_CASES = [
     "expect": { "raw": { "codex_model": "gpt-6 #2", "history_size": 20 }, "notifyAfterS": 120, "historySize": 20, "summaryModel": null }
   },
   {
+    "name": "a value that only starts with a quoted part is kept whole",
+    "text": "---\nllama-swap.start: \"C:\\Program Files\\llama-swap\\llama-swap.exe\" --config D:\\c.yaml\nollama.start: \"C:\\Program Files\\o.exe\" # quoted alone\nlmstudio.start: 'lms server' start\nlocal_runner: llama-swap\n---\n",
+    "expect": { "raw": { "llama-swap.start": "\"C:\\Program Files\\llama-swap\\llama-swap.exe\" --config D:\\c.yaml", "ollama.start": "C:\\Program Files\\o.exe", "lmstudio.start": "'lms server' start" }, "notifyAfterS": 120, "historySize": 50, "summaryModel": null, "warnings": [], "runner": "llama-swap" }
+  },
+  {
     "name": "BOM before the opening fence",
     "text": "﻿---\r\nagy_timeout_ms: 240000\r\nnotify_after_s: 0\r\n---\r\n",
     "expect": { "raw": { "agy_timeout_ms": 240000, "notify_after_s": 0 }, "notifyAfterS": 0, "historySize": 50, "summaryModel": null }

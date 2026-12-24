@@ -15,7 +15,7 @@ export const KEEP_ANSWERS = 100;
 // Only files consult wrote: an ISO time, the tool, the model, a random tag.
 const ANSWER_FILE_NAME = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-.+-[0-9a-f]{6}\.md$/;
 
-export function answersDir() {
+function answersDir() {
   return path.join(os.homedir(), '.claude', 'consult-answers');
 }
 

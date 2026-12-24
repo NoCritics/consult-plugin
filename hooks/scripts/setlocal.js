@@ -24,6 +24,9 @@ process.on('warning', (warning) => {
   process.stderr.write(`${warning.name}: ${warning.message}\n`);
 });
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { setupLocal, unloadLocal } from '../../mcp/lib/local-setup.js';
 import { keepBackup } from '../../mcp/lib/local-runners.js';
 import { loadSettings } from '../../mcp/lib/settings.js';
@@ -62,9 +65,13 @@ async function answer(project, command, argument) {
   if (command === 'save') {
     const change = changeFrom(argument);
     delete change.preview;
-    if (change.keep_backup === true) keepBackup();
+    const keptEarlier = change.keep_backup === true;
+    if (keptEarlier) keepBackup();
     delete change.keep_backup;
-    return setupLocal(change, settings, { reloadSettings });
+    // A .bak is made of the file as it was: with no file yet there is none.
+    const hadFile = fs.existsSync(path.join(os.homedir(), '.claude', 'consult.local.md'));
+    const result = await setupLocal(change, settings, { reloadSettings });
+    return { ...result, backup_made: !keptEarlier && hadFile && result.saved !== undefined };
   }
   if (command === 'unload') {
     return unloadLocal(argument, settings);

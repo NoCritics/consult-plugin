@@ -1,6 +1,7 @@
 // Council orchestration: parallel generation, anonymization, parallel judging,
-// Borda-count aggregation. All three CLIs are invoked as fresh subprocesses
-// for both rounds, so each judge has no shared state with its sibling generator.
+// Borda-count aggregation. Every participant is called afresh in both rounds (a
+// CLI subprocess, or a request to the local runner), so a judge shares no state
+// with the generator of the same model.
 //
 // Aggregation: Borda count. With N candidates, 1st place earns N-1 points,
 // 2nd earns N-2, ..., last earns 0. Summed across all judges.
@@ -82,11 +83,18 @@ function buildJudgePrompt(originalPrompt, labeledCandidates) {
 }
 
 export function parseRanking(text, expectedLabels) {
-  const found = [];
+  const places = [];
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^\s*\d+(?:st|nd|rd|th):\s*([A-Za-z])\b/);
-    if (m) found.push(m[1].toUpperCase());
+    const m = line.match(/^\s*(\d+)(?:st|nd|rd|th)?:\s*([A-Za-z])\b/);
+    if (m) places.push({ place: Number(m[1]), label: m[2].toUpperCase() });
   }
+  // A judge may list worst first: the numbers say the ranking when they are
+  // exactly 1..n. Otherwise they say nothing and the line order stands.
+  const numbered = new Set(places.map((one) => one.place));
+  if (numbered.size === places.length && places.every((one) => one.place >= 1 && one.place <= places.length)) {
+    places.sort((a, b) => a.place - b.place);
+  }
+  const found = places.map((one) => one.label);
   if (found.length !== expectedLabels.length) return null;
   const seen = new Set(found);
   if (seen.size !== expectedLabels.length) return null;
@@ -362,6 +370,14 @@ export async function councilVote({ prompt, images, participants, use_bare, verb
     degraded: aliveModels.length < requested.length,
     total_latency_ms: Date.now() - started
   };
+
+  // An answer its own provider marked as cut off says so here; the judges see
+  // only the answer text, which keeps the ranking anonymous.
+  const warnings = [];
+  for (const model of aliveModels) {
+    if (candidates[model].warning) warnings.push({ participant: model, warning: candidates[model].warning });
+  }
+  if (warnings.length) result.warnings = warnings;
 
   if (failures.length) result.failures = failures;
   if (judgeFailures.length) result.judge_failures = judgeFailures;

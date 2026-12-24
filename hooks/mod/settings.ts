@@ -1,5 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
+import { COUNCIL_DEFAULT_MEMBERS } from './outcome'
+
 // The mod reads the same consult.local.md as the MCP server (project file
 // first, then the global one) and the same defaults.json, so each call's
 // progress bar spans the limit the server enforces.
@@ -15,13 +17,14 @@ export type ConsultSettings = {
 }
 
 // Used when defaults.json cannot be read: the same values it ships with.
-export const BUILT_IN_DEFAULTS: Record<string, number> = {
+const BUILT_IN_DEFAULTS: Record<string, number> = {
   timeout_ms: 180000,
   codex_timeout_floor_ms: 600000,
   agy_image_timeout_ms: 300000,
   codex_image_timeout_ms: 300000,
   notify_after_s: 120,
   history_size: 50,
+  local_slow_floor_ms: 1200000,
 }
 
 const TIMEOUT_S_MIN = 30
@@ -154,7 +157,8 @@ export function parseFrontmatter(text: string): Frontmatter {
     if (!pair) continue
     const key = pair[1] as string
     let value = pair[2] ?? ''
-    const quoted = value.match(/^(['"])(.*?)\1/)
+    // Quoted only when nothing but a comment follows the closing quote.
+    const quoted = value.match(/^(['"])((?:(?!\1).)*)\1(?:\s+#.*)?$/)
     if (quoted) {
       out[key] = quoted[2] ?? ''
       continue
@@ -225,7 +229,8 @@ async function readSettingsFile($: EngineInterface, path: string): Promise<Front
 async function readSettings($: EngineInterface): Promise<Frontmatter> {
   let projectPath: string | null = null
   try {
-    projectPath = `${await $.session.cwd()}/.claude/consult.local.md`
+    // The root, as the server's: a Bash cd moves the cwd, never the project.
+    projectPath = `${await $.session.root()}/.claude/consult.local.md`
   } catch {
     // no project file to read
   }
@@ -295,8 +300,6 @@ function providerLimitMs(provider: string, s: ConsultSettings, defaults: Record<
   return baseMs
 }
 
-const COUNCIL_DEFAULT_MEMBERS = ['claude', 'codex', 'agy']
-
 // As the servers' image timeouts: two minutes more per extra image, up to 30
 // minutes. A count the server would refuse counts as one image.
 function imageLimitMs(settingKey: string, args: Record<string, unknown>, s: ConsultSettings, defaults: Record<string, number>): number {
@@ -309,15 +312,16 @@ function imageLimitMs(settingKey: string, args: Record<string, unknown>, s: Cons
 export function callLimitMs(tool: string, args: Record<string, unknown>, s: ConsultSettings, defaults: Record<string, number>): number {
   const perCall = timeoutFromArgs(args)
   if (tool === 'council_vote') {
-    // Two rounds: the members answer, then they judge each other.
-    if (perCall !== null) return 2 * perCall
+    // Up to three rounds: the members answer, they judge each other, and a judge whose
+    // ranking can't be read is asked once more.
+    if (perCall !== null) return 3 * perCall
     const councilBase = positiveSetting(s, 'council_timeout_ms') ?? baseTimeoutMs(s, defaults)
     const members = Array.isArray(args.participants) && args.participants.length > 0 ? args.participants : COUNCIL_DEFAULT_MEMBERS
     let longest = 0
     for (const member of members) {
       longest = Math.max(longest, providerLimitMs(String(member), s, defaults, councilBase))
     }
-    return 2 * longest
+    return 3 * longest
   }
   if (perCall !== null) return perCall
   if (tool === 'agy_generate_image') return imageLimitMs('agy_image_timeout_ms', args, s, defaults)

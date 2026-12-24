@@ -30,7 +30,8 @@
 //   opencode-ratelimit-then-answer  a provider.rate-limit error (retryAfterMs FAKE_RETRY_AFTER_MS, default 1000) and exit 1 when
 //               the -m model is FAKE_LIMITED_MODEL; otherwise opencode-answer
 //   opencode-all-limited  the rate-limit error on every model
-//   opencode-error  an error event that is no limit, exit 1
+//   opencode-error  an error event that is no limit (FAKE_ERROR_MESSAGE as its text), exit 1
+//   FAKE_ANSWER: the answer's text, also written to stderr. In it and in FAKE_ERROR_MESSAGE, {KEY} is OPENROUTER_API_KEY.
 //   opencode-read-other-change  as opencode-answer (the folder changes come from FAKE_OTHER_FILE and FAKE_DELETE_FILE)
 //
 // FAKE_ARGS_LOG: a JSON line (arguments, start of the prompt, cwd, PWD, XDG_DATA_HOME, TEMP) is appended at every opencode start.
@@ -48,6 +49,7 @@ import { spawn, execFileSync } from 'node:child_process';
 
 const scenario = process.env.FAKE_SCENARIO || 'ok';
 const threadId = process.env.FAKE_THREAD_ID || '5eed5eed-0000-4000-8000-000000000001';
+// Followed by this script's path on the grandchild's command line, which tells one test run's from another's.
 const GRANDCHILD_MARKER = 'consult-fake-grandchild';
 
 function emit(event) {
@@ -66,6 +68,11 @@ function hangForever() {
 
 const prompt = await readStdin();
 const args = process.argv.slice(2);
+
+// `{KEY}` in a text becomes the OpenRouter key this worker was given, as a worker that prints its environment would.
+function withKey(text) {
+  return text.replaceAll('{KEY}', process.env.OPENROUTER_API_KEY || '');
+}
 
 // An opencode stream, shaped as opencode-read.jsonl and opencode-ratelimit.jsonl have it.
 function opencodeRun() {
@@ -88,7 +95,7 @@ function opencodeRun() {
     return;
   }
   if (scenario === 'opencode-error') {
-    emit({ type: 'error', ...common, error: { type: 'provider.error', status: 500, message: 'The model fell over.' } });
+    emit({ type: 'error', ...common, error: { type: 'provider.error', status: 500, message: withKey(process.env.FAKE_ERROR_MESSAGE || 'The model fell over.') } });
     process.exitCode = 1;
     return;
   }
@@ -103,7 +110,8 @@ function opencodeRun() {
   }
   if (process.env.FAKE_OTHER_FILE) fs.writeFileSync(process.env.FAKE_OTHER_FILE, 'changed by another session\n');
   if (process.env.FAKE_DELETE_FILE) fs.rmSync(process.env.FAKE_DELETE_FILE);
-  emit({ type: 'text', ...common, part: { type: 'text', text: `Answer from ${model}.` } });
+  if (process.env.FAKE_ANSWER) process.stderr.write(`${withKey(process.env.FAKE_ANSWER)}\n`);
+  emit({ type: 'text', ...common, part: { type: 'text', text: withKey(process.env.FAKE_ANSWER || `Answer from ${model}.`) } });
   emit({ type: 'step_finish', ...common, part: { type: 'step-finish', reason: 'stop', cost: 0 } });
 }
 
@@ -157,13 +165,13 @@ if (scenario === 'ok') {
   let tick = 0;
   setInterval(() => emit({ type: 'item.completed', item: { type: 'agent_message', text: `tick ${tick++}` } }), 250);
 } else if (scenario === 'grandchild') {
-  const grandchild = spawn(process.execPath, ['-e', `setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}`], { stdio: 'ignore' });
+  const grandchild = spawn(process.execPath, ['-e', `setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER} ${process.argv[1]}`], { stdio: 'ignore' });
   fs.writeFileSync(process.env.FAKE_GRANDCHILD_FILE, String(grandchild.pid));
   emit({ type: 'thread.started', thread_id: threadId });
   hangForever();
 } else if (scenario === 'lingering') {
   // A complete codex stream and exit 0, but a grandchild is left holding stdout open.
-  const grandchild = spawn(process.execPath, ['-e', `setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}`], { stdio: ['ignore', 'inherit', 'inherit'], detached: process.platform === 'win32' }); // detached on Windows only: there a child otherwise dies with its parent; on POSIX it would leave the worker's process group, as a real CLI's child does not
+  const grandchild = spawn(process.execPath, ['-e', `setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER} ${process.argv[1]}`], { stdio: ['ignore', 'inherit', 'inherit'], detached: process.platform === 'win32' }); // detached on Windows only: there a child otherwise dies with its parent; on POSIX it would leave the worker's process group, as a real CLI's child does not
   grandchild.unref();
   fs.writeFileSync(process.env.FAKE_GRANDCHILD_FILE, String(grandchild.pid));
   emit({ type: 'thread.started', thread_id: threadId });

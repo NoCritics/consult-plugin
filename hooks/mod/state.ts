@@ -19,6 +19,10 @@ export const INITIAL_HEALTH: Health = {
 
 export const INITIAL_PANE: PaneView = { tab: 'answers', expandedId: null, sessionShown: 10, earlierShown: 10 }
 
+// A save of this session made consult.local.md.bak, the file as it was before: both tabs
+// write that file, so later saves of either keep it.
+export const INITIAL_BACKUP_MADE: boolean = false
+
 export const INITIAL_DELEGATE: DelegateWatch = { owned: [], elsewhere: [], earlierSessions: [], band: [] }
 
 export const INITIAL_DELEGATED: DelegatedView = {
@@ -31,7 +35,6 @@ export const INITIAL_DELEGATED: DelegatedView = {
   isFoldOpen: false,
   edits: {},
   saving: false,
-  globalWritten: false,
   savedMessage: null,
   seq: 0,
 }
@@ -49,6 +52,5 @@ export const INITIAL_LOCAL: LocalSetupView = {
   previewing: false,
   changeSeq: 0,
   saving: false,
-  backedUp: false,
   savedMessage: null,
 }
